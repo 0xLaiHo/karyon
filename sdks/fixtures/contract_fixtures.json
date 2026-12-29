@@ -1,0 +1,296 @@
+{
+  "version": "0.1.0",
+  "namespaceReplay": {
+    "namespace": "team-sdk",
+    "idempotencyKey": "fork-idem-1",
+    "parentId": "cap_parent_1",
+    "requestBody": {
+      "parentId": "cap_parent_1",
+      "timeoutMs": 5000,
+      "label": "branch-a"
+    },
+    "responseBody": {
+      "forkKey": {
+        "namespace": "team-sdk",
+        "requestId": "fork-idem-1"
+      },
+      "status": "COMMITTED",
+      "parentId": "cap_parent_1",
+      "childId": "cap_child_1",
+      "budgetPoolId": "pool_shared_1",
+      "decisionSeq": 42,
+      "childLifecycle": "ready",
+      "parentLifecycle": "ready",
+      "ready": true,
+      "errorReason": null,
+      "nodeTimingsUs": null
+    },
+    "conflictStatus": 409,
+    "conflictBody": {
+      "error": "409 conflict: fork key 'team-sdk:fork-idem-1' already bound to different parameters"
+    }
+  },
+  "queuedSameParentFork": {
+    "parentId": "cap_parent_1",
+    "keys": ["fork-q1", "fork-q2"],
+    "expectedChildIds": ["cap_child_q1", "cap_child_q2"]
+  },
+  "capsuleBusy": {
+    "status": 409,
+    "body": {
+      "error": "409 capsule busy: active turn in progress on cap_parent_1"
+    }
+  },
+  "writableExternalMountRejection": {
+    "status": 400,
+    "spec": {
+      "namespace": "team-sdk",
+      "image": "karyon/rust:1.85",
+      "mounts": [
+        {
+          "hostPath": "/srv/data",
+          "guestPath": "/data",
+          "readOnly": false,
+          "forkableHint": true
+        }
+      ]
+    },
+    "body": {
+      "error": "bad request: writable external mount '/data' rejects Fork in v0.1"
+    }
+  },
+  "sseCursorAndEvictionGap": {
+    "afterSeq": 0,
+    "rawStream": "id: 2\nevent: evictionGap\ndata: {\"seq\":2,\"namespace\":\"team-sdk\",\"capsuleId\":\"cap_child_1\",\"epoch\":1,\"timestampMs\":1700000000002,\"payload\":{\"type\":\"evictionGap\",\"dropped_before_seq\":2}}\n\nid: 3\nevent: agent\ndata: {\"seq\":3,\"namespace\":\"team-sdk\",\"capsuleId\":\"cap_child_1\",\"epoch\":1,\"timestampMs\":1700000000003,\"payload\":{\"type\":\"agent\",\"kind\":\"outputText\",\"text\":\"step 3\"}}\n\nid: 4\nevent: agent\ndata: {\"seq\":4,\"namespace\":\"team-sdk\",\"capsuleId\":\"cap_child_1\",\"epoch\":1,\"timestampMs\":1700000000004,\"payload\":{\"type\":\"agent\",\"kind\":\"turnCompleted\",\"turn_seq\":2,\"workspace_digest\":\"sha256:abc\"}}\n\n",
+    "expectedDroppedBeforeSeq": 2,
+    "expectedLastSeq": 4
+  },
+  "protectedTestPathsJob": {
+    "idempotencyKey": "best-1",
+    "requestBody": {
+      "name": "best-of-2-fix",
+      "spec": {
+        "verifyCommand": ["/bin/sh", "tests/check.sh"],
+        "protectedTestPaths": ["tests"]
+      },
+      "candidateCount": 2,
+      "sharedBudgetMicroUsd": 1000000
+    }
+  },
+  "gitignoreSnapshotPacking": {
+    "rootGitignore": "# secrets & build artifacts\n*.env\n.env*\n!.env.example\nconfig/secrets.json\n**/keys/*.pem\n/root-only.secret\nlogs/\n",
+    "nestedGitignores": {
+      "services/api/.gitignore": "local.token\n*.bak\n"
+    },
+    "files": [
+      ".git/HEAD",
+      "src/main.txt",
+      ".env",
+      ".env.local",
+      ".env.example",
+      "nested/prod.env",
+      "config/secrets.json",
+      "other/config/secrets.json",
+      "keys/root.pem",
+      "a/b/keys/deep.pem",
+      "root-only.secret",
+      "sub/root-only.secret",
+      "logs/app.log",
+      "services/api/local.token",
+      "services/api/temp.bak",
+      "services/api/handler.txt",
+      "local.token"
+    ],
+    "expectedIncluded": [
+      ".git/HEAD",
+      ".gitignore",
+      "src/main.txt",
+      ".env.example",
+      "other/config/secrets.json",
+      "sub/root-only.secret",
+      "services/api/.gitignore",
+      "services/api/handler.txt",
+      "local.token"
+    ],
+    "expectedExcluded": [
+      ".env",
+      ".env.local",
+      "nested/prod.env",
+      "config/secrets.json",
+      "keys/root.pem",
+      "a/b/keys/deep.pem",
+      "root-only.secret",
+      "logs/app.log",
+      "services/api/local.token",
+      "services/api/temp.bak"
+    ]
+  },
+  "multiServerFailover": {
+    "retryableStatuses": [502, 503, 504],
+    "sseReconnectHeader": "Last-Event-ID",
+    "ptyResizeFrame": {
+      "type": "resize",
+      "cols": 132,
+      "rows": 42
+    },
+    "serviceCreateRequest": {
+      "workloadId": "svc-alerts",
+      "namespace": "team-sdk",
+      "dedupKeyExpression": "$.alert.service",
+      "webhookSecret": "whsec-contract-test",
+      "idleTtlMs": 30000,
+      "maxCostMicroUsd": 1000000
+    }
+  },
+  "recoveryAndSnapshots": {
+    "nodeId": "node-east-1",
+    "escapedNodeId": "node/east-1",
+    "nodeRecovery": {
+      "nodeId": "node-east-1",
+      "epoch": 7,
+      "state": "temporarilyUnreachable",
+      "leaseDeadlineMs": 1700000030000,
+      "diskLoss": null
+    },
+    "diskLossDeclaration": {
+      "expectedEpoch": 7,
+      "reason": "nvme array replaced after media failure"
+    },
+    "diskLossReceipt": {
+      "nodeId": "node-east-1",
+      "nodeEpoch": 7,
+      "confirmedAtMs": 1700000040000,
+      "reason": "nvme array replaced after media failure"
+    },
+    "capsuleId": "cap_recovery_1",
+    "capsuleRecovery": {
+      "capsuleId": "cap_recovery_1",
+      "nodeId": "node-east-1",
+      "nodeEpoch": 7,
+      "lifecycle": "faulted",
+      "workspaceState": "permanentlyLost",
+      "artifacts": [
+        {
+          "snapshotId": "snap_recovery_1",
+          "sha256": "e5cc4a3807689c94edd272fd7950865ba40f79304c5b70943cf011c339f0b3f2",
+          "bytes": 36,
+          "downloadPath": "/v1/snapshots/snap_recovery_1",
+          "recordedAtMs": 1700000025000
+        }
+      ]
+    },
+    "snapshotUploadResponse": {
+      "snapshotId": "snap_recovery_1",
+      "sha256": "e5cc4a3807689c94edd272fd7950865ba40f79304c5b70943cf011c339f0b3f2",
+      "bytes": 36,
+      "preservedGit": true
+    },
+    "sampleSnapshotUtf8": "karyon-snapshot-contract-payload-v1\n",
+    "snapshotChecksumHeader": "X-Karyon-Sha256",
+    "retryJobId": "job_lost_1",
+    "replacementParentId": "cap_replacement_1",
+    "retryJobResponse": {
+      "jobId": "job_retry_2",
+      "namespace": "team-sdk",
+      "revision": 1,
+      "status": "SUBMITTED",
+      "budgetPoolId": "pool_job_1",
+      "spec": {
+        "verifyCommand": [
+          "/bin/sh",
+          "tests/check.sh"
+        ],
+        "protectedTestPaths": [
+          "tests"
+        ]
+      },
+      "candidateCount": 2,
+      "candidateCapsuleIds": [],
+      "verifications": [],
+      "winningCandidateIndex": null,
+      "winnerFiles": {},
+      "createdAtMs": 1700000050000,
+      "updatedAtMs": 1700000050000,
+      "execution": {
+        "parentCapsuleId": "cap_replacement_1",
+        "lostNodeId": "node-east-1",
+        "retryOf": "job_lost_1"
+      }
+    }
+  },
+  "openapiRequiredEndpoints": {
+    "/livez": ["get"],
+    "/metrics": ["get"],
+    "/readyz": ["get"],
+    "/v1/approvals": ["get", "post"],
+    "/v1/approvals/{id}/approve": ["post"],
+    "/v1/approvals/{id}/deny": ["post"],
+    "/v1/audit": ["get"],
+    "/v1/blackboard/leases": ["post"],
+    "/v1/blackboard/{key}": ["get", "put"],
+    "/v1/budget-pools": ["post"],
+    "/v1/budget-pools/{id}": ["get"],
+    "/v1/budget-pools/{id}/unknown-spends": ["post"],
+    "/v1/budget-pools/{id}/unknown-spends/{operation_id}/reconcile": ["post"],
+    "/v1/capsules": ["get", "post"],
+    "/v1/capsules/{id}": ["get"],
+    "/v1/capsules/{id}/archive": ["get"],
+    "/v1/capsules/{id}/events": ["get"],
+    "/v1/capsules/{id}/exec": ["post"],
+    "/v1/capsules/{id}/files": ["get", "put"],
+    "/v1/capsules/{id}/fork": ["post"],
+    "/v1/capsules/{id}/fork-many": ["post"],
+    "/v1/capsules/{id}/governance-check": ["post"],
+    "/v1/capsules/{id}/grants": ["post"],
+    "/v1/capsules/{id}/grants/{grant_id}/revoke": ["post"],
+    "/v1/capsules/{id}/port-forward": ["get"],
+    "/v1/capsules/{id}/pty": ["get"],
+    "/v1/capsules/{id}/recovery": ["get"],
+    "/v1/capsules/{id}/release": ["post"],
+    "/v1/capsules/{id}/snapshots": ["post"],
+    "/v1/capsules/{id}/turns": ["post"],
+    "/v1/cluster/backup-cutpoint": ["post"],
+    "/v1/cluster/backup-cutpoints/{id}": ["get"],
+    "/v1/cluster/backup-cutpoints/{id}/artifacts": ["get"],
+    "/v1/cluster/backup-cutpoints/{id}/artifacts/{digest}": ["get"],
+    "/v1/cluster/members": ["get", "post"],
+    "/v1/cluster/members/{raft_id}": ["delete"],
+    "/v1/health": ["get"],
+    "/v1/jobs": ["get", "post"],
+    "/v1/jobs/{id}": ["get"],
+    "/v1/jobs/{id}/archive": ["get"],
+    "/v1/jobs/{id}/archive/snapshot": ["get"],
+    "/v1/jobs/{id}/events": ["get"],
+    "/v1/jobs/{id}/retry": ["post"],
+    "/v1/nodes": ["get"],
+    "/v1/nodes/{id}/cordon": ["post"],
+    "/v1/nodes/{id}/disk-loss": ["post"],
+    "/v1/nodes/{id}/drain": ["post"],
+    "/v1/nodes/{id}/recovery": ["get"],
+    "/v1/nodes/{id}/uncordon": ["post"],
+    "/v1/openapi.json": ["get"],
+    "/v1/services": ["get", "post"],
+    "/v1/services/{id}": ["get", "delete"],
+    "/v1/services/{id}/events": ["get", "post"],
+    "/v1/snapshots/upload": ["post"],
+    "/v1/snapshots/{id}": ["get"],
+    "/v1/tokens": ["get", "post"],
+    "/v1/tokens/{key_id}/revoke": ["post"]
+  },
+  "openapiRequiredSchemas": [
+    "NodeRecovery",
+    "DiskLossReceipt",
+    "WorkspaceArtifactRef",
+    "CapsuleRecovery",
+    "SnapshotUploadResponse",
+    "JobRunRecord",
+    "JobRunStatus",
+    "BackupCutpointManifest",
+    "BackupCutpointArtifactsResponse",
+    "ClusterMembersStatus",
+    "CapsuleSpec",
+    "CapsuleRecord",
+    "ForkOutcome",
+    "ForkManyOutcome"
+  ]
+}

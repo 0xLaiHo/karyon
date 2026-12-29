@@ -1,0 +1,102 @@
+name: Release
+
+'on':
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Linux build mode
+        required: true
+        type: choice
+        default: glibc
+        options: [musl, glibc]
+
+permissions:
+  contents: read
+
+env:
+  # Use glibc for tags while the substrate ioctl calls require glibc types.
+  MODE: ${{ inputs.mode || 'glibc' }}
+  GLIBC_VERSION: "2.31"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - name: Gate release on lint and invariants
+        run: |
+          bash scripts/ci_lint.sh
+          git diff --exit-code -- Cargo.lock
+
+      - name: Install musl toolchain
+        if: env.MODE == 'musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - uses: actions/setup-python@v7
+        if: env.MODE == 'glibc'
+        with:
+          python-version: "3.12"
+      - name: Install Zig and cargo-zigbuild
+        if: env.MODE == 'glibc'
+        run: |
+          python -m pip install 'ziglang==0.14.1' 'cargo-zigbuild==0.25.1'
+          python -c 'from pathlib import Path; import ziglang; print(Path(ziglang.__file__).parent)' >> "$GITHUB_PATH"
+
+      - name: Build and verify Linux amd64
+        run: |
+          bash scripts/build_portable_linux.sh --mode "$MODE" --glibc-version "$GLIBC_VERSION"
+          bash scripts/build_portable_linux.sh --mode "$MODE" --glibc-version "$GLIBC_VERSION" --verify-only dist/karyon-linux-amd64
+          if [[ $MODE == glibc ]]; then
+            ldd ./dist/karyon-linux-amd64
+          fi
+          ./dist/karyon-linux-amd64 --version
+      - name: Package binary and deployment files
+        run: |
+          shopt -s nullglob
+          extras=(deploy/systemd/*.service deploy/observability/*)
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
+            -czf dist/karyon-linux-amd64.tar.gz "${extras[@]}" -C dist karyon-linux-amd64
+          cd dist
+          sha256sum --check karyon-linux-amd64.sha256
+          sha256sum karyon-linux-amd64 karyon-linux-amd64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: karyon-linux-amd64-${{ env.MODE }}
+          if-no-files-found: error
+          path: |
+            dist/karyon-linux-amd64
+            dist/karyon-linux-amd64.sha256
+            dist/karyon-linux-amd64.tar.gz
+            dist/SHA256SUMS
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: karyon-linux-amd64-${{ env.MODE }}
+          path: dist
+      - name: Publish verified assets for the existing tag
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            karyon-linux-amd64 karyon-linux-amd64.sha256 karyon-linux-amd64.tar.gz SHA256SUMS

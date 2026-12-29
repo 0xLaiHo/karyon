@@ -1,0 +1,10 @@
+name = "exec"
+driver_version = "0.1.0"
+binary = "/bin/sh"
+binary_version = "exec-builtin"
+session_format_version = "none"
+supports_session_fork = false
+sessionless = true
+fork_strategy = "unsupported"
+output_protocol = "plain"
+turn_args = ["-lc", "{{prompt}}"]

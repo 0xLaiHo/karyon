@@ -1,0 +1,139 @@
+# Scrape each voter directly, with one Control job and one separate Node job per
+# cluster. Enable --metrics-listen on each Node and scrape its /metrics endpoint.
+# job and instance are Prometheus target labels. Node rules exclude
+# Control's copies of Node telemetry, which can outlive a disconnected Node.
+# Tune the traffic and latency thresholds to your workload. The Node's soft and
+# hard storage watermarks are 80% and 90%. Silence warm-pool alerts during drain.
+groups:
+  - name: karyon.raft
+    rules:
+      - alert: KaryonRaftNoLeader
+        expr: sum by (job) (karyon_raft_is_leader) == 0 or absent(karyon_raft_is_leader)
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: No Karyon Raft leader visible
+          description: Check voter scrape health, /readyz and /v1/cluster/members. Verify peer connectivity and a voting majority before retrying writes.
+
+      - alert: KaryonRaftMultipleLeaders
+        expr: sum by (job) (karyon_raft_is_leader) > 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Multiple Karyon voters reporting leadership
+          description: '{{ $labels.job }} has {{ $value }} reported leaders. Check duplicate scrape targets, cluster identities and Raft terms before allowing writes.'
+
+      - alert: KaryonRaftCommitLatencyHigh
+        expr: |
+          histogram_quantile(0.99, sum by (job, le) (rate(karyon_raft_commit_duration_seconds_bucket[5m]))) > 0.25
+          and on (job) sum by (job) (increase(karyon_raft_commit_duration_seconds_count[5m])) >= 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Raft commit P99 exceeds 250 ms
+          description: '{{ $labels.job }} commit P99 is {{ $value | humanizeDuration }}. Compare apply latency, voter disk latency and peer round trips.'
+
+  - name: karyon.capsules
+    rules:
+      - alert: KaryonAcquireLatencyHigh
+        expr: |
+          histogram_quantile(0.95, sum by (job, le) (rate(karyon_acquire_duration_seconds_bucket[5m]))) > 1
+          and on (job) sum by (job) (increase(karyon_acquire_duration_seconds_count[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Capsule Acquire P95 exceeds 1 s
+          description: '{{ $labels.job }} Acquire P95 is {{ $value | humanizeDuration }}. Check warm slots, image pulls and scheduling pressure.'
+
+      - alert: KaryonForkLatencyHigh
+        expr: |
+          histogram_quantile(0.95, sum by (job, le) (rate(karyon_fork_duration_seconds_bucket[5m]))) > 0.5
+          and on (job) sum by (job) (increase(karyon_fork_duration_seconds_count[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Capsule Fork P95 exceeds 500 ms
+          description: '{{ $labels.job }} Fork P95 is {{ $value | humanizeDuration }}. Check snapshot latency, dm-thin capacity and storage contention.'
+
+  - name: karyon.nodes
+    rules:
+      - alert: KaryonDmThinDataUsageWarning
+        expr: |
+          (karyon_dmthin_data_usage_ratio >= 0.8 and karyon_dmthin_data_usage_ratio < 0.9)
+          unless on (job, instance) karyon_raft_is_leader
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: dm-thin data usage reached the soft watermark
+          description: 'Node {{ $labels.node_id }} uses {{ $value | humanizePercentage }} of thin data space. Check cache reclamation and plan pool expansion.'
+
+      - alert: KaryonDmThinDataUsageCritical
+        expr: karyon_dmthin_data_usage_ratio >= 0.9 unless on (job, instance) karyon_raft_is_leader
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: dm-thin data usage reached the hard watermark
+          description: 'Node {{ $labels.node_id }} uses {{ $value | humanizePercentage }} of thin data space. Check DiskPressure and restore free capacity before admitting work.'
+
+      - alert: KaryonDmThinMetadataUsageCritical
+        expr: karyon_dmthin_metadata_usage_ratio >= 0.9 unless on (job, instance) karyon_raft_is_leader
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: dm-thin metadata usage reached the hard watermark
+          description: 'Node {{ $labels.node_id }} uses {{ $value | humanizePercentage }} of thin metadata. Pause snapshot growth and check metadata expansion capacity immediately.'
+
+      - alert: KaryonWarmPoolExhausted
+        expr: karyon_warm_pool_available == 0 unless on (job, instance) karyon_raft_is_leader
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: No warm slots available
+          description: 'Node {{ $labels.node_id }} has been out of warm slots for 5 minutes. Check drain status, replenishment errors and available resources.'
+
+      - alert: KaryonEbpfDropSpike
+        expr: rate(karyon_ebpf_drops_total[5m]) > 10 unless on (job, instance) karyon_raft_is_leader
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Sustained eBPF policy drops
+          description: 'Node {{ $labels.node_id }} averages {{ $value | humanize }} drops/s. Compare recent workload and network policy changes.'
+
+  - name: karyon.gateway
+    rules:
+      - alert: KaryonSseEvictionGaps
+        expr: increase(karyon_sse_eviction_gaps_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: SSE subscribers missed events
+          description: '{{ $labels.instance }} emitted eviction gaps in the last 5 minutes. Check slow subscribers and resynchronize affected clients.'
+
+      - alert: KaryonGatewayRateLimitBurst
+        expr: rate(karyon_http_rate_limited_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: HTTP rate limiting exceeds 10 requests/s
+          description: '{{ $labels.instance }} rate-limits {{ $value | humanize }} requests/s. Check traffic bursts and client retry backoff.'
+
+      - alert: KaryonGatewayConcurrencyOverload
+        expr: rate(karyon_http_concurrency_rejected_total[5m]) > 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: HTTP concurrency rejections exceed 1 request/s
+          description: '{{ $labels.instance }} rejects {{ $value | humanize }} requests/s at the concurrency limit. Check in-flight requests, downstream latency and gateway capacity.'

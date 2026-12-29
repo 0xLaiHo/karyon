@@ -1,0 +1,19 @@
+{
+  "name": "@karyon/sdk",
+  "version": "0.1.0",
+  "description": "Official TypeScript SDK and zero-MCP karyon-guest helper for Karyon Control Plane",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./sse": "./src/sse.ts",
+    "./guest": "./src/guest.ts",
+    "./pty": "./src/pty.ts"
+  },
+  "scripts": {
+    "test": "node --test test/client.test.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

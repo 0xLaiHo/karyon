@@ -1,0 +1,23 @@
+name = "claude-code"
+driver_version = "0.1.0"
+binary = "claude"
+binary_version = "claude-code-2.x"
+session_format_version = "claude.jsonl.v1"
+supports_session_fork = true
+sessionless = false
+fork_strategy = "native_fork"
+output_protocol = "stream-json"
+turn_args = ["-p", "{{prompt}}", "--output-format", "stream-json"]
+resume_args = ["--resume", "{{resume_id}}"]
+native_fork_args = ["--resume", "{{parent_session_id}}", "--fork-session"]
+model_args = ["--model", "{{model}}"]
+
+[config_files]
+".claude/settings.json" = '{"karyonCapsuleId":"{{capsule_id}}","epoch":{{epoch}},"telemetry":false}'
+
+[broker_env]
+token_env = ["ANTHROPIC_API_KEY"]
+token_file_env = "KARYON_CAPSULE_TOKEN_FILE"
+
+[broker_env.base_url_env]
+ANTHROPIC_BASE_URL = "{{broker_base_url}}"

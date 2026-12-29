@@ -1,0 +1,39 @@
+[package]
+name = "karyon-substrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+hex.workspace = true
+karyon-oci = { path = "../karyon-oci" }
+karyon-schema = { path = "../karyon-schema" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+karyon-broker = { path = "../karyon-broker" }
+karyon-drivers = { path = "../karyon-drivers" }
+tempfile.workspace = true
+
+[[test]]
+name = "linux_containment_isolation"
+harness = false
+
+[[test]]
+name = "netkit_ebpf_and_warm_netns"
+harness = false

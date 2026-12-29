@@ -1,0 +1,50 @@
+[package]
+name = "karyon-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hex.workspace = true
+karyon-broker = { path = "../karyon-broker" }
+karyon-control = { path = "../karyon-control" }
+karyon-drivers = { path = "../karyon-drivers" }
+karyon-hub = { path = "../karyon-hub" }
+karyon-oci = { path = "../karyon-oci" }
+karyon-schema = { path = "../karyon-schema" }
+karyon-substrate = { path = "../karyon-substrate" }
+rcgen.workspace = true
+rmp-serde.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tokio-yamux.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+rusqlite.workspace = true
+ring = "0.17"
+axum.workspace = true
+reqwest.workspace = true
+
+[[test]]
+name = "shim_hot_upgrade_and_real_drivers"
+harness = false

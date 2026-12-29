@@ -1,0 +1,37 @@
+[package]
+name = "karyon-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+karyon-control = { path = "../../crates/karyon-control" }
+karyon-schema = { path = "../../crates/karyon-schema" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+bytes.workspace = true
+hex.workspace = true
+karyon-broker = { path = "../../crates/karyon-broker" }
+karyon-hub = { path = "../../crates/karyon-hub" }
+karyon-node = { path = "../../crates/karyon-node" }
+karyon-oci = { path = "../../crates/karyon-oci" }
+karyon-substrate = { path = "../../crates/karyon-substrate" }
+sha2.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true

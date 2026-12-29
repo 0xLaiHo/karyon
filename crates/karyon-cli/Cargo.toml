@@ -1,0 +1,48 @@
+[package]
+name = "karyon-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "karyon"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hex.workspace = true
+karyon-broker = { path = "../karyon-broker" }
+karyon-control = { path = "../karyon-control" }
+karyon-drivers = { path = "../karyon-drivers" }
+karyon-hub = { path = "../karyon-hub" }
+karyon-oci = { path = "../karyon-oci" }
+karyon-schema = { path = "../karyon-schema" }
+karyon-substrate = { path = "../karyon-substrate" }
+karyon-node = { path = "../karyon-node" }
+ratatui.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+ring = "0.17"
+rusqlite.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+tokio-yamux.workspace = true

@@ -1,0 +1,15 @@
+name = "acp-jsonl"
+driver_version = "0.1.0"
+binary = "karyon-acp"
+binary_version = "acp-jsonl-1.0"
+session_format_version = "acp.jsonl.v1"
+supports_session_fork = true
+sessionless = false
+fork_strategy = "local_rekey"
+output_protocol = "acp-jsonl"
+turn_args = ["--acp", "--prompt", "{{prompt}}"]
+resume_args = ["--resume", "{{resume_id}}"]
+model_args = ["--model", "{{model}}"]
+
+[config_files]
+".karyon-acp/agent.json" = '{"protocol":"acp-jsonl-v1","capsuleId":"{{capsule_id}}"}'

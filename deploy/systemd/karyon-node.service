@@ -1,0 +1,26 @@
+[Unit]
+Description=Karyon Execution Node Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=KARYON_NODE_STATE_DIR=/var/lib/karyon/node
+Environment=KARYON_NODE_TLS_DIR=/var/lib/karyon/node/tls
+Environment=KARYON_NODE_ID=node-1
+Environment=KARYON_SERVER_ADDRS=127.0.0.1:7789
+Environment=KARYON_NODE_METRICS_LISTEN=127.0.0.1:9101
+EnvironmentFile=-/etc/karyon/node.env
+ExecStartPre=-/sbin/modprobe overlay
+ExecStart=/usr/local/bin/karyon node --state-dir ${KARYON_NODE_STATE_DIR} --tls-dir ${KARYON_NODE_TLS_DIR} --node-id ${KARYON_NODE_ID} --server-addrs ${KARYON_SERVER_ADDRS} --metrics-listen ${KARYON_NODE_METRICS_LISTEN} $KARYON_NODE_EXTRA_ARGS
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+KillMode=process
+TimeoutStopSec=30s
+Delegate=yes
+LimitNOFILE=1048576
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

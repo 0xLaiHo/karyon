@@ -1,0 +1,28 @@
+[Unit]
+Description=Karyon Control Plane Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=KARYON_STATE_DIR=/var/lib/karyon/server
+Environment=KARYON_TLS_DIR=/var/lib/karyon/server/tls
+Environment=KARYON_HTTP_LISTEN=0.0.0.0:7788
+Environment=KARYON_TUNNEL_LISTEN=0.0.0.0:7789
+Environment=KARYON_RAFT_LISTEN=0.0.0.0:7790
+Environment=KARYON_RAFT_ID=1
+Environment=KARYON_MAX_INFLIGHT_REQUESTS=1024
+Environment=KARYON_TENANT_RATE_LIMIT_RPS=200
+Environment=KARYON_TENANT_RATE_LIMIT_BURST=400
+EnvironmentFile=-/etc/karyon/server.env
+ExecStart=/usr/local/bin/karyon server --state-dir ${KARYON_STATE_DIR} --tls-dir ${KARYON_TLS_DIR} --http-listen ${KARYON_HTTP_LISTEN} --tunnel-listen ${KARYON_TUNNEL_LISTEN} --raft-listen ${KARYON_RAFT_LISTEN} --raft-id ${KARYON_RAFT_ID} $KARYON_SERVER_EXTRA_ARGS
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+KillMode=process
+TimeoutStopSec=30s
+LimitNOFILE=1048576
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

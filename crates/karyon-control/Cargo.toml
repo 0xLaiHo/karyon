@@ -1,0 +1,46 @@
+[package]
+name = "karyon-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+karyon-broker = { path = "../karyon-broker" }
+karyon-schema = { path = "../karyon-schema" }
+openraft.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+ring = "0.17"
+rusqlite = { workspace = true, features = ["backup", "serialize"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tokio-yamux.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zstd.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+karyon-node = { path = "../karyon-node" }
+karyon-hub = { path = "../karyon-hub" }
+karyon-oci = { path = "../karyon-oci" }
+karyon-substrate = { path = "../karyon-substrate" }

@@ -1,0 +1,602 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Scrape one Control job and one Node job per cluster, with a target for each process.",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "uid": "karyon-cluster-operations",
+  "title": "Karyon · Cluster operations",
+  "description": "Choose the Control and Node jobs from the same cluster. Enable --metrics-listen on each Node and scrape each voter and Node directly. Node panels use local telemetry to avoid counting Control's mirrored samples. For empty latency plots, check scrape health and the sample count in the selected rate interval.",
+  "tags": ["karyon","operations"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "timezone": "browser",
+  "time": {"from":"now-6h","to":"now"},
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "control_job",
+        "label": "Control job",
+        "type": "query",
+        "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+        "refresh": 1,
+        "sort": 1,
+        "multi": false,
+        "includeAll": false,
+        "query": {"query":"label_values(karyon_raft_is_leader, job)","refId":"StandardVariableQuery"}
+      },
+      {
+        "name": "node_job",
+        "label": "Node job",
+        "type": "query",
+        "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+        "refresh": 1,
+        "sort": 1,
+        "multi": false,
+        "includeAll": false,
+        "query": {
+          "query": "label_values(karyon_budget_slice_remaining_micro_usd, job)",
+          "refId": "StandardVariableQuery"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Control Plane · Raft & leadership",
+      "gridPos": {"x":0,"y":0,"w":24,"h":1},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Reported leaders",
+      "description": "Expect exactly one leader. No data means voter metrics are unavailable.",
+      "gridPos": {"x":0,"y":1,"w":4,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "color": {"mode":"thresholds"},
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{"value":null,"color":"red"},{"value":1,"color":"green"},{"value":2,"color":"red"}]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "reduceOptions": {"calcs":["lastNotNull"],"fields":"","values":false}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(karyon_raft_is_leader{job=\"$control_job\"})",
+          "legendFormat": "Leaders",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Leadership by voter",
+      "description": "1 = leader, 0 = follower",
+      "gridPos": {"x":4,"y":1,"w":6,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {
+        "defaults": {"unit":"none","min":0,"max":1,"decimals":0,"custom":{"lineInterpolation":"stepAfter"}},
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "karyon_raft_is_leader{job=\"$control_job\"}",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Raft commit",
+      "gridPos": {"x":10,"y":1,"w":7,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (job, le) (rate(karyon_raft_commit_duration_seconds_bucket{job=\"$control_job\"}[$__rate_interval])))",
+          "legendFormat": "P95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (job, le) (rate(karyon_raft_commit_duration_seconds_bucket{job=\"$control_job\"}[$__rate_interval])))",
+          "legendFormat": "P99"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Raft apply",
+      "gridPos": {"x":17,"y":1,"w":7,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (job, le) (rate(karyon_raft_apply_duration_seconds_bucket{job=\"$control_job\"}[$__rate_interval])))",
+          "legendFormat": "P95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (job, le) (rate(karyon_raft_apply_duration_seconds_bucket{job=\"$control_job\"}[$__rate_interval])))",
+          "legendFormat": "P99"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "row",
+      "title": "HTTP gateway · Admission & rate limits",
+      "gridPos": {"x":0,"y":9,"w":24,"h":1},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "In-flight requests",
+      "gridPos": {"x":0,"y":10,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"short","min":0,"decimals":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "karyon_http_inflight_requests{job=\"$control_job\"}",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Rate-limited requests",
+      "gridPos": {"x":8,"y":10,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"reqps","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(karyon_http_rate_limited_total{job=\"$control_job\"}[$__rate_interval])",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Concurrency rejections",
+      "gridPos": {"x":16,"y":10,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"reqps","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(karyon_http_concurrency_rejected_total{job=\"$control_job\"}[$__rate_interval])",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "row",
+      "title": "Capsule lifecycle · P95 & P99 latency",
+      "gridPos": {"x":0,"y":18,"w":24,"h":1},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Acquire",
+      "gridPos": {"x":0,"y":19,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (job, le) (rate(karyon_acquire_duration_seconds_bucket{job=~\"$control_job|$node_job\"}[$__rate_interval])))",
+          "legendFormat": "{{job}} · P95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (job, le) (rate(karyon_acquire_duration_seconds_bucket{job=~\"$control_job|$node_job\"}[$__rate_interval])))",
+          "legendFormat": "{{job}} · P99"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Fork",
+      "gridPos": {"x":12,"y":19,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (job, le) (rate(karyon_fork_duration_seconds_bucket{job=~\"$control_job|$node_job\"}[$__rate_interval])))",
+          "legendFormat": "{{job}} · P95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (job, le) (rate(karyon_fork_duration_seconds_bucket{job=~\"$control_job|$node_job\"}[$__rate_interval])))",
+          "legendFormat": "{{job}} · P99"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Mount",
+      "gridPos": {"x":0,"y":27,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (job, le) (rate(karyon_mount_duration_seconds_bucket{job=~\"$control_job|$node_job\"}[$__rate_interval])))",
+          "legendFormat": "{{job}} · P95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (job, le) (rate(karyon_mount_duration_seconds_bucket{job=~\"$control_job|$node_job\"}[$__rate_interval])))",
+          "legendFormat": "{{job}} · P99"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Release",
+      "gridPos": {"x":12,"y":27,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (job, le) (rate(karyon_release_duration_seconds_bucket{job=~\"$control_job|$node_job\"}[$__rate_interval])))",
+          "legendFormat": "{{job}} · P95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (job, le) (rate(karyon_release_duration_seconds_bucket{job=~\"$control_job|$node_job\"}[$__rate_interval])))",
+          "legendFormat": "{{job}} · P99"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "row",
+      "title": "Node · dm-thin & WarmPool",
+      "gridPos": {"x":0,"y":35,"w":24,"h":1},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "dm-thin data usage",
+      "description": "The Node reports thin-pool usage when KARYON_THIN_POOL is configured.",
+      "gridPos": {"x":0,"y":36,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{"value":null,"color":"green"},{"value":0.8,"color":"orange"},{"value":0.9,"color":"red"}]
+          },
+          "custom": {"thresholdsStyle":{"mode":"dashed"}}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "karyon_dmthin_data_usage_ratio{job=\"$node_job\"}",
+          "legendFormat": "{{node_id}}"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "dm-thin metadata usage",
+      "description": "The Node reports thin-pool usage when KARYON_THIN_POOL is configured.",
+      "gridPos": {"x":8,"y":36,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{"value":null,"color":"green"},{"value":0.8,"color":"orange"},{"value":0.9,"color":"red"}]
+          },
+          "custom": {"thresholdsStyle":{"mode":"dashed"}}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "karyon_dmthin_metadata_usage_ratio{job=\"$node_job\"}",
+          "legendFormat": "{{node_id}}"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "WarmPool slots available",
+      "gridPos": {"x":16,"y":36,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"short","min":0,"decimals":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "karyon_warm_pool_available{job=\"$node_job\"}",
+          "legendFormat": "{{node_id}}"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "row",
+      "title": "Security & delivery · eBPF drops, audit events & SSE gaps",
+      "gridPos": {"x":0,"y":44,"w":24,"h":1},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "eBPF drops",
+      "gridPos": {"x":0,"y":45,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"ops","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(karyon_ebpf_drops_total{job=\"$node_job\"}[$__rate_interval])",
+          "legendFormat": "{{node_id}}"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Audit events",
+      "gridPos": {"x":8,"y":45,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"ops","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(karyon_audit_events_total{job=\"$control_job\"}[$__rate_interval])",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "SSE eviction gaps",
+      "gridPos": {"x":16,"y":45,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"ops","min":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(karyon_sse_eviction_gaps_total{job=\"$control_job\"}[$__rate_interval])",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "row",
+      "title": "Active streams & budget spend",
+      "gridPos": {"x":0,"y":53,"w":24,"h":1},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Control streams",
+      "gridPos": {"x":0,"y":54,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"short","min":0,"decimals":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (kind) (karyon_active_streams{job=\"$control_job\"})",
+          "legendFormat": "{{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Node streams",
+      "gridPos": {"x":12,"y":54,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"short","min":0,"decimals":0},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "karyon_active_streams{job=\"$node_job\"}",
+          "legendFormat": "{{node_id}} · {{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Control budget · rolling 1h",
+      "description": "Leases authorize future spending. Only settled amounts represent spend.",
+      "gridPos": {"x":0,"y":62,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"currencyUSD","min":0,"decimals":4},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(karyon_budget_spent_micro_usd_total{job=\"$control_job\"}[1h])) / 1e6",
+          "legendFormat": "Settled"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(karyon_budget_slice_leased_micro_usd{job=\"$control_job\"}[1h])) / 1e6",
+          "legendFormat": "Leased"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Node spend · rolling 1h",
+      "description": "Node-local settlements can also appear in Control totals after reconciliation. Keep the two views separate.",
+      "gridPos": {"x":8,"y":62,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"currencyUSD","min":0,"decimals":4},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(karyon_budget_spent_micro_usd_total{job=\"$node_job\"}[1h]) / 1e6",
+          "legendFormat": "{{node_id}}"
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "Remaining quota slices",
+      "gridPos": {"x":16,"y":62,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"currencyUSD","min":0,"decimals":4},"overrides":[]},
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "karyon_budget_slice_remaining_micro_usd{job=\"$node_job\"} / 1e6",
+          "legendFormat": "{{node_id}}"
+        }
+      ]
+    }
+  ]
+}
