@@ -11,7 +11,7 @@
     "./pty": "./src/pty.ts"
   },
   "scripts": {
-    "test": "node --test test/client.test.ts"
+    "test": "node --test \"test/*.test.ts\""
   },
   "engines": {
     "node": ">=22.0.0"

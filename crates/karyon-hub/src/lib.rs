@@ -6,16 +6,18 @@ pub mod mcp_bridge;
 pub mod uds_server;
 
 pub use git_proxy::{
-    GitObjectFormat, GitOperationRecord, GitOperationStatus, GitReceiveResponse, GitRefAction,
-    GitRefOpRecord, GitRemoteConfig, GitRemoteFault, GitSmartHttpGuard, ParsedReceiveCommand,
-    encode_receive_pack_request, parse_receive_pack_request, run_git_ls_remote,
+    GitHttpAuthScheme, GitObjectFormat, GitOperationRecord, GitOperationStatus, GitReceiveResponse,
+    GitRefAction, GitRefOpRecord, GitRemoteConfig, GitRemoteFault, GitSmartHttpGuard,
+    GitUpstreamTarget, HostSecretResolver, ParsedReceiveCommand, encode_receive_pack_request,
+    parse_info_refs_advertisement, parse_receive_pack_request, run_git_ls_remote,
 };
 pub use grants::{GrantManager, git_scope_allows, ref_matches_pattern};
 pub use mcp_bridge::{
-    ActivateCapabilityRequest, ActivateCapabilityResponse, CapabilityLayerMounter,
-    InMemoryLayerMounter, LinuxToolsLayerMounter, McpCapsuleContext, McpJsonRpcError,
-    McpJsonRpcRequest, McpJsonRpcResponse, activate_capability, handle_mcp_jsonrpc,
-    validate_capability_layer_id,
+    ActivateCapabilityRequest, ActivateCapabilityResponse, ApprovalBridgeSink,
+    CapabilityLayerMounter, InMemoryLayerMounter, LinuxToolsLayerMounter, McpCapsuleContext,
+    McpJsonRpcError, McpJsonRpcRequest, McpJsonRpcResponse, UpstreamMcpAuthScheme,
+    UpstreamMcpRegistry, UpstreamMcpServerConfig, UpstreamMcpToolMode, UpstreamMcpToolSpec,
+    activate_capability, handle_mcp_jsonrpc, validate_capability_layer_id,
 };
 #[cfg(unix)]
 pub use uds_server::send_uds_http_request;
@@ -73,6 +75,7 @@ pub enum HubError {
 pub struct BoundHubOrigin {
     fenced: bool,
     node_admission: Arc<std::sync::atomic::AtomicBool>,
+    upstream_mcp: Arc<UpstreamMcpRegistry>,
     pub capsule_id: CapsuleId,
     pub namespace: Namespace,
     pub epoch: Epoch,
@@ -104,6 +107,7 @@ pub struct CapsuleHubRegistry {
     grants: Arc<GrantManager>,
     mounter: Arc<dyn CapabilityLayerMounter>,
     git_guard: Option<Arc<GitSmartHttpGuard>>,
+    upstream_mcp: Arc<UpstreamMcpRegistry>,
     limits: HubServerLimits,
     global_conns: Arc<tokio::sync::Semaphore>,
     origins: Arc<RwLock<HashMap<CapsuleId, BoundHubOrigin>>>,
@@ -138,6 +142,7 @@ impl CapsuleHubRegistry {
             grants,
             mounter,
             git_guard,
+            upstream_mcp: Arc::default(),
             limits,
             global_conns: Arc::new(tokio::sync::Semaphore::new(limits.max_conns_total.max(1))),
             origins: Arc::new(RwLock::new(HashMap::new())),
@@ -154,6 +159,23 @@ impl CapsuleHubRegistry {
 
     pub fn grants(&self) -> &Arc<GrantManager> {
         &self.grants
+    }
+
+    pub fn with_upstream_mcp(mut self, registry: impl Into<Arc<UpstreamMcpRegistry>>) -> Self {
+        self.upstream_mcp = registry.into();
+        self
+    }
+
+    pub fn register_upstream_mcp(&self, config: UpstreamMcpServerConfig) -> Result<(), HubError> {
+        self.upstream_mcp.register(config)
+    }
+
+    pub fn set_mcp_secret_resolver(&self, resolver: Arc<dyn HostSecretResolver>) {
+        self.upstream_mcp.set_secret_resolver(resolver);
+    }
+
+    pub fn set_approval_sink(&self, sink: Arc<dyn ApprovalBridgeSink>) {
+        self.upstream_mcp.set_approval_sink(sink);
     }
 
     pub fn mounter(&self) -> &Arc<dyn CapabilityLayerMounter> {
@@ -218,6 +240,7 @@ impl CapsuleHubRegistry {
             BoundHubOrigin {
                 fenced: false,
                 node_admission: self.node_admission.clone(),
+                upstream_mcp: self.upstream_mcp.clone(),
                 capsule_id: capsule_id.clone(),
                 namespace,
                 epoch,
@@ -256,6 +279,9 @@ impl CapsuleHubRegistry {
     pub async fn release_capsule_hub(&self, capsule_id: &CapsuleId) {
         self.unregister_capsule_tools_stage(capsule_id);
         self.grants.revoke_all_for_capsule(capsule_id);
+        if let Some(sink) = self.upstream_mcp.approval_sink() {
+            sink.on_capsule_released(capsule_id);
+        }
         let removed = self.origins.write().await.remove(capsule_id);
         #[cfg(unix)]
         {

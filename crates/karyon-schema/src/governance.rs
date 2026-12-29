@@ -197,6 +197,21 @@ pub struct ApprovalRequest {
     pub created_at_ms: i64,
 }
 
+/// A committed approval transition. The sequence is global across namespaces.
+#[derive(Serialize, Deserialize, JsonSchema, ToSchema, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalEvent {
+    pub seq: u64,
+    pub approval_id: String,
+    pub capsule_id: CapsuleId,
+    pub namespace: Namespace,
+    pub capability_id: String,
+    pub kind: String,
+    pub status: ApprovalStatus,
+    pub detail: serde_json::Value,
+    pub timestamp_ms: i64,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, ToSchema, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CapsuleTokenClaims {

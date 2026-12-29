@@ -10,8 +10,9 @@ use crate::capsule::{
     OperationId, ResourceLimits, SecurityPolicy, WorkloadId, WorkspaceMountSpec,
 };
 use crate::governance::{
-    ApprovalRequest, ApprovalStatus, BudgetPoolSpec, BudgetPoolState, BudgetReservationRequest,
-    BudgetSettlementRequest, CapabilityGrant, CapsuleTokenClaims, GitGrantScope, GrantScope,
+    ApprovalEvent, ApprovalRequest, ApprovalStatus, BudgetPoolSpec, BudgetPoolState,
+    BudgetReservationRequest, BudgetSettlementRequest, CapabilityGrant, CapsuleTokenClaims,
+    GitGrantScope, GrantScope,
 };
 use crate::pricing::{ModelPrice, PricingCatalog, TokenUsage};
 use crate::trace::{AuditEventKind, GovernanceAuditEvent};
@@ -253,8 +254,20 @@ struct ReadinessResponse {
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+struct AuditChainCheckpoint {
+    archived_through_seq: u64,
+    checkpoint_hash: String,
+    archived_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_cutpoint_id: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 struct AuditResponse {
     events: Vec<GovernanceAuditEvent>,
+    #[schema(required = true)]
+    checkpoint: Option<AuditChainCheckpoint>,
     chain_valid: bool,
     head_hash: Option<String>,
     chain_error: Option<String>,
@@ -427,6 +440,18 @@ struct PortForwardInfo {
 #[serde(rename_all = "camelCase")]
 struct CandidateTurn {
     prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    args: Option<Vec<String>>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -505,6 +530,17 @@ struct CandidateVerification {
     stderr: String,
     tamper_attempts: Vec<ProtectedPathTamper>,
     mounted_ro_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    score: Option<f64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[schema(required = false)]
+    metrics: BTreeMap<String, f64>,
+    #[schema(required = false, default = 0)]
+    spent_micro_usd: u64,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -949,7 +985,8 @@ fn doc_metrics() {}
     path = "/v1/audit",
     security(("bearerAuth" = [])),
     params(
-        ("limit" = Option<usize>, Query, description = "Maximum events to return"),
+        ("after_seq" = Option<u64>, Query, description = "Return events strictly after this sequence in ascending order. Omit to select the latest events."),
+        ("limit" = Option<usize>, Query, description = "Maximum events to return (default 200, clamped to 1–2000)"),
         ("verify" = Option<bool>, Query, description = "Verify the audit hash chain (default true)")
     ),
     responses(
@@ -1481,6 +1518,23 @@ fn doc_ingest_service_event() {}
 fn doc_approvals() {}
 
 #[utoipa::path(
+    get,
+    path = "/v1/approvals/events",
+    security(("bearerAuth" = [])),
+    params(
+        ("afterSeq" = Option<u64>, Query, description = "Resume after this sequence, overriding Last-Event-ID"),
+        ("follow" = Option<bool>, Query, description = "Keep streaming after replay (default false)"),
+        ("Last-Event-ID" = Option<u64>, Header, description = "Resume cursor"),
+        ("queueCap" = Option<usize>, Query, description = "Subscriber queue capacity, clamped to 1–1024")
+    ),
+    responses(
+        (status = 200, description = "Approval events in the caller namespace. Each SSE data field contains an ApprovalEvent.", body = String, content_type = "text/event-stream")
+    )
+)]
+#[allow(dead_code)]
+fn doc_approval_events() {}
+
+#[utoipa::path(
     post,
     path = "/v1/approvals",
     security(("bearerAuth" = [])),
@@ -1730,6 +1784,7 @@ impl utoipa::Modify for RecoveryBearer {
         doc_service_events,
         doc_ingest_service_event,
         doc_approvals,
+        doc_approval_events,
         doc_park_approval,
         doc_approve,
         doc_deny,
@@ -1774,6 +1829,7 @@ impl utoipa::Modify for RecoveryBearer {
         LivenessResponse,
         ReadinessResponse,
         AuditResponse,
+        AuditChainCheckpoint,
         NodeTaint,
         NodeCapacitySnapshot,
         NodesResponse,
@@ -1881,6 +1937,7 @@ impl utoipa::Modify for RecoveryBearer {
         GrantScope,
         CapabilityGrant,
         ApprovalStatus,
+        ApprovalEvent,
         ApprovalRequest,
         CapsuleTokenClaims,
         TokenUsage,
@@ -1943,6 +2000,24 @@ mod tests {
     }
 
     #[test]
+    fn lineage_and_audit_page_contract() {
+        let doc: Value = serde_json::from_str(&export_openapi_json()).expect("OpenAPI JSON");
+        let schemas = &doc["components"]["schemas"];
+        let capsule = &schemas["CapsuleRecord"];
+        for field in ["capsuleId", "parentId", "branchLabel", "createdAtMs"] {
+            assert!(capsule["properties"][field].is_object(), "{field}");
+        }
+        assert!(!capsule["required"].as_array().expect("required fields").iter().any(|s| s == "branchLabel"));
+        assert!(schemas["ApprovalEvent"]["properties"]["seq"].is_object());
+        assert!(schemas["AuditResponse"]["properties"]["checkpoint"].is_object());
+        assert!(schemas["AuditChainCheckpoint"]["properties"]["archivedThroughSeq"].is_object());
+        let params = doc["paths"]["/v1/audit"]["get"]["parameters"].as_array().expect("parameters");
+        for name in ["after_seq", "limit", "verify"] {
+            assert!(params.iter().any(|p| p["in"] == "query" && p["name"] == name));
+        }
+    }
+
+    #[test]
     fn streams_and_upgrades_advertise_their_wire_formats() {
         let doc: Value = serde_json::from_str(&export_openapi_json()).expect("OpenAPI JSON");
         let paths = &doc["paths"];
@@ -1951,8 +2026,8 @@ mod tests {
         for header in ["x-karyon-cutpoint-id", "x-karyon-sha256"] {
             assert!(artifact["headers"][header].is_object(), "{header}");
         }
-        for resource in ["capsules", "jobs", "services"] {
-            let path = format!("/v1/{resource}/{{id}}/events");
+        for resource in ["capsules/{id}", "jobs/{id}", "services/{id}", "approvals"] {
+            let path = format!("/v1/{resource}/events");
             let get = &paths[&path]["get"];
             assert!(get["responses"]["200"]["content"]["text/event-stream"].is_object(), "{path}");
             assert!(get["parameters"].as_array().expect("SSE parameters").iter().any(|p| {

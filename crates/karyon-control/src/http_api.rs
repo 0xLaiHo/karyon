@@ -184,8 +184,10 @@ struct FilePathQuery {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EventsQuery {
+    #[serde(alias = "after_seq")]
     after_seq: Option<u64>,
     follow: Option<bool>,
+    #[serde(alias = "queue_cap")]
     queue_cap: Option<usize>,
 }
 
@@ -502,6 +504,7 @@ fn build_http_router_full(
         .route("/v1/jobs/{id}/archive", get(get_job_archive))
         .route("/v1/jobs/{id}/archive/snapshot", get(job_snapshot))
         .route("/v1/approvals", get(list_approvals).post(park_approval))
+        .route("/v1/approvals/events", get(stream_approval_events_sse))
         .route("/v1/approvals/{id}/approve", post(approve_parked_request))
         .route("/v1/approvals/{id}/deny", post(deny_parked_request))
         .layer(axum::middleware::from_fn_with_state(
@@ -547,6 +550,8 @@ async fn traceparent_middleware(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct AuditQuery {
+    #[serde(alias = "after_seq")]
+    after_seq: Option<u64>,
     limit: Option<usize>,
     verify: Option<bool>,
 }
@@ -579,20 +584,20 @@ async fn list_audit_events(
     } else {
         Some(&caller.namespace)
     };
-    let events = state
-        .service
-        .engine()
-        .list_audit_events(filter_ns, q.limit.unwrap_or(200))?;
-    let (chain_valid, head_hash, chain_error) = if q.verify.unwrap_or(true) {
-        match state.service.engine().verify_audit_log() {
-            Ok((_total, head)) => (true, Some(head), None),
-            Err(e) => (false, None, Some(e.to_string())),
-        }
-    } else {
-        (true, None, None)
+    let page = state.service.engine().audit_page(
+        filter_ns,
+        q.after_seq,
+        q.limit.unwrap_or(200).clamp(1, 2_000),
+        q.verify.unwrap_or(true),
+    )?;
+    let (chain_valid, head_hash, chain_error) = match page.verification {
+        Some(Ok(head)) => (true, Some(head), None),
+        Some(Err(e)) => (false, None, Some(e.to_string())),
+        None => (true, None, None),
     };
     Ok(Json(serde_json::json!({
-        "events": events,
+        "events": page.events,
+        "checkpoint": page.checkpoint,
         "chainValid": chain_valid,
         "headHash": head_hash,
         "chainError": chain_error,
@@ -2753,6 +2758,72 @@ async fn stream_job_events_sse(
         })
         .collect();
     Ok(Sse::new(futures::stream::iter(items)).into_response())
+}
+
+async fn stream_approval_events_sse(
+    State(state): State<HttpAppState>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Result<Response, ControlError> {
+    let mut cursor = q
+        .after_seq
+        .or_else(|| header_str(&headers, "Last-Event-ID").and_then(|s| s.parse().ok()))
+        .unwrap_or(0);
+    if !q.follow.unwrap_or(false) {
+        // A finite replay must include the committed prefix even on a lagging follower.
+        let ns = caller_for_projection_read(&state, &headers)
+            .await?
+            .namespace;
+        let events = state
+            .service
+            .workloads()
+            .read_approval_events(&ns, cursor)?;
+        let items = events.into_iter().map(|event| {
+            let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".into());
+            Ok::<_, Infallible>(
+                SseEvent::default()
+                    .id(event.seq.to_string())
+                    .event(event.kind)
+                    .data(data),
+            )
+        });
+        return Ok(Sse::new(futures::stream::iter(items)).into_response());
+    }
+
+    let ns = resolve_caller_namespace_consistent(&state, &headers).await?;
+    let cap = q
+        .queue_cap
+        .unwrap_or(crate::ws_pty::DEFAULT_SSE_SUBSCRIBER_CAPACITY)
+        .clamp(1, 1024);
+    let (mut feeder, stream) =
+        crate::ws_pty::BoundedSseFeeder::channel(cap, state.service.metrics().clone());
+    tokio::spawn(async move {
+        // Catch up and tail the same local Raft projection. Never reset the cursor
+        // on an empty read during an election, or when this replica trails it.
+        while !feeder.is_closed() {
+            let Ok(events) = state
+                .service
+                .engine()
+                .read_approval_events_page(&ns, cursor, cap as i64)
+            else {
+                break;
+            };
+            feeder.flush_pending_gap();
+            for event in events {
+                let Ok(data) = serde_json::to_string(&event) else {
+                    return;
+                };
+                if !feeder.try_push_event(event.seq, event.kind, data) {
+                    return;
+                }
+                cursor = event.seq;
+            }
+            // Limit replay bursts to one queue at a time, including on reconnect.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        feeder.finish().await;
+    });
+    Ok(crate::ws_pty::into_keepalive_sse(stream))
 }
 
 async fn list_approvals(

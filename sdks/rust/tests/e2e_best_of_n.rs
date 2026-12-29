@@ -992,3 +992,6 @@ fn k21_gitignore_snapshot_packing_contract_test() {
         "K21 Rust SDK must not follow/pack symlinks"
     );
 }
+
+#[path = "support/scenario_parity.rs"]
+mod scenario_parity;

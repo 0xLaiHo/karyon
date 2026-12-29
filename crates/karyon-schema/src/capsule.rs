@@ -340,7 +340,23 @@ fn default_fork_timeout_ms() -> u64 {
     5_000
 }
 
+fn validate_fork_label(label: Option<&str>) -> Result<(), &'static str> {
+    if let Some(label) = label
+        && (!(1..=128).contains(&label.trim().chars().count())
+            || label.chars().any(char::is_control))
+    {
+        return Err(
+            "label must be 1 to 128 characters after trimming and contain no control characters",
+        );
+    }
+    Ok(())
+}
+
 impl ForkRequestParams {
+    pub fn validate_label(&self) -> Result<(), &'static str> {
+        validate_fork_label(self.label.as_deref())
+    }
+
     /// Deterministic SHA-256 hex digest of canonical fork parameters used to reject
     /// same-key / different-parameter replays with `409 Conflict` (ADR-0013).
     pub fn canonical_digest(&self) -> String {
@@ -478,6 +494,10 @@ pub struct ForkManyRequestParams {
 }
 
 impl ForkManyRequestParams {
+    pub fn validate_label(&self) -> Result<(), &'static str> {
+        validate_fork_label(self.label.as_deref())
+    }
+
     pub fn canonical_digest(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"karyon-fork-many-v1\0");
@@ -514,6 +534,9 @@ pub struct CapsuleRecord {
     pub namespace: Namespace,
     pub node_id: NodeId,
     pub parent_id: Option<CapsuleId>,
+    /// Fork label or, for a batch, its prefix followed by a zero-based child index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_label: Option<String>,
     pub family_baseline_id: String,
     pub generation: u64,
     pub current_generation_id: String,

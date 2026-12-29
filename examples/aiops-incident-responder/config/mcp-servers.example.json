@@ -1,0 +1,34 @@
+[
+  {
+    "name": "prom",
+    "url": "https://127.0.0.1:9441/mcp",
+    "allowPrivateNetwork": true,
+    "vaultCredentialId": "prom-reader",
+    "authScheme": {"kind": "bearer"},
+    "tools": [
+      {"name": "query_range", "mode": "on_demand", "description": "Read a bounded Prometheus time series."}
+    ]
+  },
+  {
+    "name": "loki",
+    "url": "https://127.0.0.1:9442/mcp",
+    "allowPrivateNetwork": true,
+    "vaultCredentialId": "loki-reader",
+    "authScheme": {"kind": "bearer"},
+    "tools": [
+      {"name": "tail_logs", "mode": "on_demand", "description": "Read recent redacted Loki logs."}
+    ]
+  },
+  {
+    "name": "ops",
+    "url": "https://127.0.0.1:9443/mcp",
+    "allowPrivateNetwork": true,
+    "vaultCredentialId": "ops-bot",
+    "authScheme": {"kind": "bearer"},
+    "tools": [
+      {"name": "read_metrics", "mode": "on_demand", "description": "Read service health metrics."},
+      {"name": "rollback_deploy", "mode": "approval_required", "description": "Roll back an approved deployment."},
+      {"name": "create_hotfix_pr", "mode": "approval_required", "description": "Open a hotfix pull request for review."}
+    ]
+  }
+]

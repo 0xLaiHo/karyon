@@ -1,13 +1,401 @@
+use crate::git_proxy::{PinnedHttpsPool, now_ms, validate_https_url};
 use crate::grants::GrantManager;
+use crate::{BoundHubOrigin, HostSecretResolver, HubError};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use karyon_schema::{
-    ApprovalStatus, CapabilityPolicy, CapsuleId, Epoch, GrantScope, Namespace,
+    ApprovalRequest, ApprovalStatus, CapabilityPolicy, CapsuleId, Epoch, GrantScope, Namespace,
 };
+use reqwest::header::{self, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UpstreamMcpAuthScheme {
+    #[default]
+    None,
+    Bearer,
+    Header {
+        name: String,
+    },
+    Basic {
+        username: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamMcpToolMode {
+    OnDemand,
+    #[default]
+    ApprovalRequired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpstreamMcpToolSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub mode: UpstreamMcpToolMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpstreamMcpServerConfig {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub vault_credential_id: Option<String>,
+    #[serde(default)]
+    pub auth_scheme: UpstreamMcpAuthScheme,
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_private_network: bool,
+    #[serde(default)]
+    pub tools: Vec<UpstreamMcpToolSpec>,
+}
+
+pub trait ApprovalBridgeSink: Send + Sync {
+    fn on_approval_parked(&self, approval: &ApprovalRequest);
+
+    fn on_capsule_released(&self, _capsule_id: &CapsuleId) {}
+}
+
+struct McpServer {
+    config: UpstreamMcpServerConfig,
+    pool: PinnedHttpsPool,
+}
+
+#[derive(Default)]
+pub struct UpstreamMcpRegistry {
+    servers: RwLock<BTreeMap<String, Arc<McpServer>>>,
+    resolver: RwLock<Option<Arc<dyn HostSecretResolver>>>,
+    sink: RwLock<Option<Arc<dyn ApprovalBridgeSink>>>,
+}
+
+impl std::fmt::Debug for UpstreamMcpRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamMcpRegistry")
+            .finish_non_exhaustive()
+    }
+}
+
+impl UpstreamMcpRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_secret_resolver(&self, resolver: Arc<dyn HostSecretResolver>) {
+        *self.resolver.write().unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+    }
+
+    pub fn set_approval_sink(&self, sink: Arc<dyn ApprovalBridgeSink>) {
+        *self.sink.write().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    pub(crate) fn approval_sink(&self) -> Option<Arc<dyn ApprovalBridgeSink>> {
+        self.sink.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Validate before publishing the server. The endpoint and its connection pool are
+    /// immutable for the life of this registration. DNS is checked again on every call.
+    pub fn register(&self, config: UpstreamMcpServerConfig) -> Result<(), HubError> {
+        if !(1..=64).contains(&config.name.len())
+            || !config
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        {
+            return Err(HubError::Protocol("invalid MCP server name".into()));
+        }
+        let mut names = HashSet::new();
+        for tool in &config.tools {
+            if tool.name.is_empty()
+                || tool
+                    .name
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '*')
+                || !names.insert(&tool.name)
+                || is_builtin(&format!("{}.{}", config.name, tool.name))
+            {
+                return Err(HubError::Protocol(
+                    "invalid or duplicate MCP tool name".into(),
+                ));
+            }
+        }
+        let invalid_auth = || HubError::Protocol("invalid MCP authentication configuration".into());
+        match (&config.auth_scheme, config.vault_credential_id.as_deref()) {
+            (UpstreamMcpAuthScheme::None, None) => {}
+            (UpstreamMcpAuthScheme::None, _) | (_, None) => return Err(invalid_auth()),
+            (_, Some(id)) if id.trim().is_empty() => return Err(invalid_auth()),
+            (UpstreamMcpAuthScheme::Header { name }, _) => {
+                let header = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid_auth())?;
+                if matches!(
+                    header.as_str(),
+                    "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "upgrade"
+                        | "te"
+                        | "trailer"
+                        | "accept"
+                        | "content-type"
+                ) {
+                    return Err(invalid_auth());
+                }
+            }
+            (
+                UpstreamMcpAuthScheme::Basic {
+                    username: Some(user),
+                },
+                _,
+            ) if user.contains(':') || user.chars().any(char::is_control) => {
+                return Err(invalid_auth());
+            }
+            _ => {}
+        }
+        validate_https_url(&config.url, config.allow_private_network)
+            .map_err(|_| HubError::Protocol("invalid or forbidden MCP HTTPS endpoint".into()))?;
+        let mut servers = self.servers.write().unwrap_or_else(|e| e.into_inner());
+        if servers.contains_key(&config.name) {
+            return Err(HubError::Protocol("duplicate MCP server name".into()));
+        }
+        servers.insert(
+            config.name.clone(),
+            Arc::new(McpServer {
+                config,
+                pool: PinnedHttpsPool::default(),
+            }),
+        );
+        Ok(())
+    }
+
+    fn list_tools(&self, policy: &CapabilityPolicy, tools: &mut Vec<Value>) {
+        let servers = self.servers.read().unwrap_or_else(|e| e.into_inner());
+        for server in servers.values() {
+            for tool in &server.config.tools {
+                if tool_mode(policy, &server.config.name, tool).is_some() {
+                    tools.push(json!({
+                        "name": format!("{}.{}", server.config.name, tool.name),
+                        "description": tool.description,
+                        "inputSchema": {"type": "object"}
+                    }));
+                }
+            }
+        }
+    }
+}
+
+fn is_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "karyon.capabilities.list" | "karyon.capabilities.activate"
+    )
+}
+
+/// Both discovery and execution require a Capsule allowlist match. Either policy
+/// can require approval, and neither can downgrade the other to immediate access.
+fn tool_mode(
+    policy: &CapabilityPolicy,
+    server: &str,
+    tool: &UpstreamMcpToolSpec,
+) -> Option<UpstreamMcpToolMode> {
+    let exact = format!("mcp:{server}.{}", tool.name);
+    let wildcard = format!("mcp:{server}.*");
+    let allowed = |entries: &[String]| entries.iter().any(|s| s == &exact || s == &wildcard);
+    if allowed(&policy.approval_required) {
+        Some(UpstreamMcpToolMode::ApprovalRequired)
+    } else if allowed(&policy.pre_mounted) || allowed(&policy.on_demand) {
+        Some(tool.mode)
+    } else {
+        None
+    }
+}
+
+/// Deliberately carry no diagnostics across the guest boundary. In particular,
+/// resolver errors, TLS errors, and non-200 HTTP bodies may contain secrets.
+struct RelayFailure;
+
+struct McpRequest {
+    request: reqwest::RequestBuilder,
+    redactions: Vec<Zeroizing<String>>,
+}
+
+impl McpServer {
+    /// DNS, CA reads and the host Vault resolver are synchronous. This method
+    /// runs on the blocking pool, without holding any registry locks.
+    fn prepare(
+        &self,
+        resolver: Option<Arc<dyn HostSecretResolver>>,
+        ns: &Namespace,
+    ) -> Result<McpRequest, RelayFailure> {
+        let cfg = &self.config;
+        let (url, pinned) =
+            validate_https_url(&cfg.url, cfg.allow_private_network).map_err(|_| RelayFailure)?;
+        let client = self
+            .pool
+            .https_client(
+                url.host_str().ok_or(RelayFailure)?,
+                pinned,
+                cfg.ca_cert_path.as_deref(),
+            )
+            .map_err(|_| RelayFailure)?;
+        let mut request = client
+            .post(url)
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        let mut redactions = Vec::new();
+        if let Some(id) = &cfg.vault_credential_id {
+            let secret = Zeroizing::new(
+                resolver
+                    .ok_or(RelayFailure)?
+                    .resolve_git_secret(ns, id)
+                    .map_err(|_| RelayFailure)?
+                    .ok_or(RelayFailure)?,
+            );
+            if secret.is_empty() || secret.chars().any(char::is_control) {
+                return Err(RelayFailure);
+            }
+            let (name, value) = match &cfg.auth_scheme {
+                UpstreamMcpAuthScheme::Bearer => (
+                    header::AUTHORIZATION,
+                    Zeroizing::new(format!("Bearer {}", secret.as_str())),
+                ),
+                UpstreamMcpAuthScheme::Header { name } => (
+                    HeaderName::from_bytes(name.as_bytes()).map_err(|_| RelayFailure)?,
+                    secret.clone(),
+                ),
+                UpstreamMcpAuthScheme::Basic { username } => {
+                    let user = username.as_deref().unwrap_or("x-access-token");
+                    let plain = Zeroizing::new(format!("{user}:{}", secret.as_str()));
+                    let token = Zeroizing::new(STANDARD.encode(plain.as_bytes()));
+                    let value = Zeroizing::new(format!("Basic {}", token.as_str()));
+                    redactions.push(token);
+                    (header::AUTHORIZATION, value)
+                }
+                UpstreamMcpAuthScheme::None => return Err(RelayFailure),
+            };
+            let mut auth = HeaderValue::from_str(&value).map_err(|_| RelayFailure)?;
+            auth.set_sensitive(true);
+            request = request.header(name, auth);
+            if *value != *secret {
+                redactions.push(Zeroizing::new(STANDARD.encode(value.as_bytes())));
+            }
+            redactions.push(Zeroizing::new(STANDARD.encode(secret.as_bytes())));
+            redactions.push(secret);
+        }
+        Ok(McpRequest {
+            request,
+            redactions,
+        })
+    }
+}
+
+impl McpRequest {
+    async fn send(self, body: &Value) -> Result<Value, RelayFailure> {
+        let response = self
+            .request
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| RelayFailure)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(RelayFailure);
+        }
+        let mut reply = read_rpc_response(response, &body["id"]).await?;
+        if reply["jsonrpc"] != "2.0"
+            || reply.get("id") != Some(&body["id"])
+            || reply.get("result").is_some() == reply.get("error").is_some()
+        {
+            return Err(RelayFailure);
+        }
+        // Scrub decoded strings so JSON escape sequences cannot hide credentials.
+        for needle in self.redactions {
+            redact(&mut reply, &needle)?;
+        }
+        Ok(reply)
+    }
+}
+
+fn redact(value: &mut Value, needle: &str) -> Result<(), RelayFailure> {
+    match value {
+        Value::Number(number) if number.to_string().contains(needle) => return Err(RelayFailure),
+        Value::String(text) if text.contains(needle) => {
+            *text = text.replace(needle, if needle.starts_with('*') { "#" } else { "*" });
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact(value, needle)?;
+            }
+        }
+        Value::Object(map) => {
+            for (key, value) in map {
+                // Changing object keys could collide with another field.
+                if key.contains(needle) {
+                    return Err(RelayFailure);
+                }
+                redact(value, needle)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Streamable HTTP may return a JSON body or an SSE stream with notifications
+/// before the response. Bound the entire exchange and stop at the matching ID.
+async fn read_rpc_response(
+    mut response: reqwest::Response,
+    id: &Value,
+) -> Result<Value, RelayFailure> {
+    const MAX_REPLY: usize = 16 * 1024 * 1024;
+    let sse = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"));
+    let mut reply = Zeroizing::new(Vec::new());
+    let mut event = Zeroizing::new(Vec::new());
+    let mut line_start = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|_| RelayFailure)? {
+        if chunk.len() > MAX_REPLY - reply.len() {
+            return Err(RelayFailure);
+        }
+        let start = reply.len();
+        reply.extend_from_slice(&chunk);
+        if !sse {
+            continue;
+        }
+        for end in start..reply.len() {
+            if reply[end] != b'\n' {
+                continue;
+            }
+            let line = &reply[line_start..end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            line_start = end + 1;
+            if let Some(data) = line.strip_prefix(b"data:") {
+                event.extend_from_slice(data);
+                event.push(b'\n');
+            } else if line.is_empty() && !event.is_empty() {
+                let value: Value = serde_json::from_slice(&event).map_err(|_| RelayFailure)?;
+                if value.get("id") == Some(id) {
+                    return Ok(value);
+                }
+                event.clear();
+            }
+        }
+    }
+    serde_json::from_slice(&reply).map_err(|_| RelayFailure)
+}
 
 /// Pluggable host-side callback for `<1ms` read-only SquashFS / capability layer hot-mounting
 /// (ADR-0003). Mounting a read-only layer never by itself authorizes host-side restricted writes.
@@ -436,14 +824,185 @@ pub struct McpCapsuleContext<'a> {
     pub now_ms: i64,
 }
 
+impl McpCapsuleContext<'_> {
+    fn park(
+        &self,
+        cap: &str,
+        scope: GrantScope,
+        sink: Option<&dyn ApprovalBridgeSink>,
+    ) -> Result<ApprovalRequest, HubError> {
+        let approval = self.grants.request_approval(
+            self.capsule_id.clone(),
+            self.namespace.clone(),
+            cap,
+            scope,
+            self.now_ms,
+        )?;
+        if approval.status == ApprovalStatus::Pending
+            && let Some(sink) = sink
+        {
+            sink.on_approval_parked(&approval);
+        }
+        Ok(approval)
+    }
+
+    fn has_tool_grant(&self, cap: &str, name: &str, at: i64) -> bool {
+        // has_active_grant alone checks neither epoch nor scope. Require all
+        // conditions on a single live, unrevoked, unexpired Capsule grant.
+        self.grants.list_active_for_capsule(self.capsule_id, at).iter().any(|grant| {
+            &grant.namespace == self.namespace
+                && grant.epoch == self.epoch
+                && grant.capability_id == cap
+                && matches!(&grant.scope, GrantScope::Generic { resource, actions }
+                    if (resource == name || resource == cap) && actions.iter().any(|a| a == "tools/call"))
+        })
+    }
+}
+
+/// Shared by HTTP and line-delimited MCP on the bound UDS. Keep the synchronous
+/// built-in API available to callers without any host upstream configuration.
+pub(crate) async fn dispatch_mcp(
+    ctx: &McpCapsuleContext<'_>,
+    registry: &UpstreamMcpRegistry,
+    origins: &tokio::sync::RwLock<std::collections::HashMap<CapsuleId, BoundHubOrigin>>,
+    req: McpJsonRpcRequest,
+) -> (u16, Value) {
+    let name = req.params["name"].as_str().unwrap_or_default();
+    if req.jsonrpc != "2.0" || req.method != "tools/call" || is_builtin(name) {
+        let (status, reply) = handle_local_jsonrpc(ctx, req, Some(registry));
+        return (status, json!(reply));
+    }
+
+    let forbidden = || {
+        (
+            403,
+            json!(McpJsonRpcResponse::err(
+                req.id.clone(),
+                -32003,
+                "MCP tool forbidden"
+            )),
+        )
+    };
+    let Some((server_name, tool_name)) = name.split_once('.') else {
+        return forbidden();
+    };
+    let Some(server) = registry
+        .servers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(server_name)
+        .cloned()
+    else {
+        return forbidden();
+    };
+    let Some(mode) = server
+        .config
+        .tools
+        .iter()
+        .find(|t| t.name == tool_name)
+        .and_then(|tool| tool_mode(ctx.policy, server_name, tool))
+    else {
+        return forbidden();
+    };
+    let cap = format!("mcp:{name}");
+    let restricted = mode == UpstreamMcpToolMode::ApprovalRequired;
+    if restricted && !ctx.has_tool_grant(&cap, name, ctx.now_ms) {
+        let scope = GrantScope::Generic {
+            resource: name.into(),
+            actions: vec!["tools/call".into()],
+        };
+        let Ok(approval) = ctx.park(&cap, scope, registry.approval_sink().as_deref()) else {
+            return forbidden();
+        };
+        return (
+            202,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "result": {"status": "PENDING_APPROVAL", "capabilityId": cap, "approvalId": approval.approval_id}
+            }),
+        );
+    }
+
+    let failed = || {
+        (
+            502,
+            json!(McpJsonRpcResponse::err(
+                req.id.clone(),
+                -32002,
+                "MCP upstream unavailable"
+            )),
+        )
+    };
+    let resolver = registry
+        .resolver
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let namespace = ctx.namespace.clone();
+    let Ok(Ok(request)) =
+        tokio::task::spawn_blocking(move || server.prepare(resolver, &namespace)).await
+    else {
+        return failed();
+    };
+    // A grant can expire or be revoked while resolving the address or Vault ID.
+    let admitted = origins
+        .read()
+        .await
+        .get(ctx.capsule_id)
+        .is_some_and(|current| {
+            current.allows_admission()
+                && current.epoch == ctx.epoch
+                && &current.namespace == ctx.namespace
+                && &current.policy == ctx.policy
+        });
+    if !admitted
+        || !ctx.grants.is_capsule_live(ctx.capsule_id)
+        || (restricted && !ctx.has_tool_grant(&cap, name, now_ms()))
+    {
+        return forbidden();
+    }
+    let body = json!({
+        "jsonrpc": "2.0", "id": req.id, "method": "tools/call",
+        "params": {"name": tool_name, "arguments": req.params.get("arguments").unwrap_or(&json!({}))}
+    });
+    match request.send(&body).await {
+        Ok(reply) => (200, reply),
+        Err(_) => failed(),
+    }
+}
+
 /// Evaluates capability activation for both HTTP `POST /v1/plugins/activate` and MCP
 /// `tools/call` -> `karyon.capabilities.activate`.
 pub fn activate_capability(
     ctx: &McpCapsuleContext<'_>,
     req: &ActivateCapabilityRequest,
 ) -> (u16, ActivateCapabilityResponse) {
+    activate_capability_with_sink(ctx, req, None)
+}
+
+pub(crate) fn activate_capability_with_sink(
+    ctx: &McpCapsuleContext<'_>,
+    req: &ActivateCapabilityRequest,
+    sink: Option<&dyn ApprovalBridgeSink>,
+) -> (u16, ActivateCapabilityResponse) {
     let start = Instant::now();
     let cap = req.capability_id.as_str();
+
+    // An MCP capability has no mountable layer. Only the registered tools/call
+    // path may choose the resource and actions for an upstream approval.
+    if cap.starts_with("mcp:") {
+        return (
+            403,
+            ActivateCapabilityResponse {
+                capability_id: cap.to_owned(),
+                status: "FORBIDDEN".to_owned(),
+                mount_path: None,
+                approval_id: None,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            },
+        );
+    }
 
     // 1. Pre-mounted or on-demand read-only capability -> immediate <1ms layer hot-mount
     if ctx.policy.pre_mounted.iter().any(|c| c == cap)
@@ -499,13 +1058,7 @@ pub fn activate_capability(
             resource: cap.to_owned(),
             actions: vec!["use".to_owned()],
         });
-        match ctx.grants.request_approval(
-            ctx.capsule_id.clone(),
-            ctx.namespace.clone(),
-            cap.to_owned(),
-            scope,
-            ctx.now_ms,
-        ) {
+        match ctx.park(cap, scope, sink) {
             Ok(approval) => {
                 return (
                     202,
@@ -560,6 +1113,14 @@ pub(crate) fn handle_mcp_jsonrpc_http(
     ctx: &McpCapsuleContext<'_>,
     req: McpJsonRpcRequest,
 ) -> (u16, McpJsonRpcResponse) {
+    handle_local_jsonrpc(ctx, req, None)
+}
+
+fn handle_local_jsonrpc(
+    ctx: &McpCapsuleContext<'_>,
+    req: McpJsonRpcRequest,
+    registry: Option<&UpstreamMcpRegistry>,
+) -> (u16, McpJsonRpcResponse) {
     if req.jsonrpc != "2.0" {
         return (
             400,
@@ -584,21 +1145,22 @@ pub(crate) fn handle_mcp_jsonrpc_http(
                 "epoch": ctx.epoch.0
             }),
         ),
-        "tools/list" => McpJsonRpcResponse::ok(
-            req.id,
-            json!({
-                "tools": [
-                    {
-                        "name": "karyon.capabilities.list",
-                        "description": "List pre-mounted, on-demand, approval-required capabilities and active grants for this Capsule"
-                    },
-                    {
-                        "name": "karyon.capabilities.activate",
-                        "description": "Hot-mount a read-only on-demand Capability layer or park a scoped ApprovalRequest"
-                    }
-                ]
-            }),
-        ),
+        "tools/list" => {
+            let mut tools = vec![
+                json!({
+                    "name": "karyon.capabilities.list",
+                    "description": "List pre-mounted, on-demand, approval-required capabilities and active grants for this Capsule"
+                }),
+                json!({
+                    "name": "karyon.capabilities.activate",
+                    "description": "Hot-mount a read-only on-demand Capability layer or park a scoped ApprovalRequest"
+                }),
+            ];
+            if let Some(registry) = registry {
+                registry.list_tools(ctx.policy, &mut tools);
+            }
+            McpJsonRpcResponse::ok(req.id, json!({"tools": tools}))
+        }
         "tools/call" => {
             let tool_name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = req
@@ -624,7 +1186,9 @@ pub(crate) fn handle_mcp_jsonrpc_http(
                 "karyon.capabilities.activate" => {
                     match serde_json::from_value::<ActivateCapabilityRequest>(args) {
                         Ok(act_req) => {
-                            let (http_status, resp) = activate_capability(ctx, &act_req);
+                            let sink = registry.and_then(UpstreamMcpRegistry::approval_sink);
+                            let (http_status, resp) =
+                                activate_capability_with_sink(ctx, &act_req, sink.as_deref());
                             if http_status == 200 || http_status == 202 {
                                 McpJsonRpcResponse::ok(
                                     req.id,

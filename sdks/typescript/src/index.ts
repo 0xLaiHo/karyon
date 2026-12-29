@@ -7,18 +7,24 @@ import { Readable, Transform, promises as streams } from "node:stream";
 import type { Writable } from "node:stream";
 import timers from "node:timers";
 import zlib from "node:zlib";
-import { dialPtyWebSocket, PtySession } from "./pty.ts";
-import type { OpenPtyOptions } from "./pty.ts";
+import { dialWebSocket, PortForwardSession, PtySession, WebSocketUpgradeError } from "./pty.ts";
+import type { OpenPtyOptions, SessionConstructor } from "./pty.ts";
+import type {
+  ApprovalEvent, ApprovalRequest, AuditListResponse, BudgetPoolSpec, BudgetPoolState,
+  CandidateTurn, CandidateVerification, CapabilityGrant, GrantScope, ParkedJobApproval, WinnerArchive,
+} from "./scenarios.ts";
 import { parseSseStream } from "./sse.ts";
 
 export { parseSseStream } from "./sse.ts";
 export type { SseFrame } from "./sse.ts";
 export { DEFAULT_HUB_SOCKET, KaryonGuestClient } from "./guest.ts";
 export type { GuestActivateResponse, GuestCapabilitiesResponse } from "./guest.ts";
-export { PtySession } from "./pty.ts";
+export { PortForwardSession, PtySession } from "./pty.ts";
 export type { OpenPtyOptions } from "./pty.ts";
+export type * from "./scenarios.ts";
 
 export const DEFAULT_SNAPSHOT_MAX_BYTES = 512 * 1024 * 1024;
+const APPROVAL_EVENTS_PATH = "/v1/approvals/events";
 
 export class SnapshotChecksumError extends Error {
   override name = "SnapshotChecksumError";
@@ -103,9 +109,16 @@ export interface CapsuleRecord {
   capsuleId: string;
   namespace: string;
   nodeId: string;
+  parentId?: string | null;
+  branchLabel?: string | null;
+  familyBaselineId?: string;
+  generation?: number;
+  currentGenerationId?: string;
   epoch: number;
   lifecycle: string;
   budgetPoolId?: string;
+  createdAtMs?: number;
+  updatedAtMs?: number;
 }
 
 export interface AcquireResponse {
@@ -132,6 +145,21 @@ export interface ForkOutcome {
   ready: boolean;
   errorReason: string | null;
   nodeTimingsUs: unknown;
+}
+
+export interface ForkManyRequestParams {
+  parentId: string;
+  count: number;
+  timeoutMs: number;
+  label?: string | null;
+}
+
+export interface ForkManyOutcome {
+  forkKey: ForkOutcome["forkKey"];
+  parentId: string;
+  sealedGenerationId: string;
+  budgetPoolId: string;
+  children: ForkOutcome[];
 }
 
 export interface KaryonEventPayload {
@@ -165,28 +193,41 @@ export interface AgentJobSpec {
 }
 
 export interface SubmitJobRequest {
-  name?: string;
+  name?: string | null;
   spec: AgentJobSpec;
   candidateCount?: number;
   sharedBudgetMicroUsd?: number;
-  parentCapsuleId?: string;
-  baselineWorkspaceDir?: string;
+  parentCapsuleId?: string | null;
+  baselineWorkspaceDir?: string | null;
+  template?: CapsuleSpec | null;
+  baselineFiles?: Record<string, string>;
+  candidateTurns?: CandidateTurn[];
 }
 
 export interface JobRunRecord {
   jobId: string;
   namespace: string;
+  revision?: number;
   name?: string | null;
   status: string;
   budgetPoolId: string;
   spec: AgentJobSpec;
   candidateCount: number;
   candidateCapsuleIds: string[];
+  verifications?: CandidateVerification[];
   winningCandidateIndex: number | null;
+  winnerArchive?: WinnerArchive | null;
   winnerFiles?: Record<string, string>;
+  createdAtMs?: number;
+  updatedAtMs?: number;
   execution?: {
+    submission?: SubmitJobRequest | null;
     parentCapsuleId?: string | null;
     nodeId?: string | null;
+    baselineDigest?: string | null;
+    protectedDigests?: Record<string, string>;
+    verifierCapsuleIds?: string[];
+    candidateErrors?: Record<string, string>;
     snapshotSha256?: string | null;
     diffSha256?: string | null;
     failure?: string | null;
@@ -223,12 +264,79 @@ function isRetryableStatus(status: number): boolean {
   return status === 502 || status === 503 || status === 504;
 }
 
-async function* readResponseFrames(body: ReadableStream<Uint8Array>) {
+function requestEvents(client: KaryonClient, path: string, cursor: number, signal?: AbortSignal) {
+  return client.request("GET", path, {
+    headers: { Accept: "text/event-stream", "Last-Event-ID": String(cursor) },
+    signal,
+  });
+}
+
+async function* readResponseFrames(body: ReadableStream<Uint8Array>, live = false) {
   try {
-    yield* parseSseStream(body);
+    yield* parseSseStream(body, !live);
   } finally {
     // The parser releases the reader lock. Closing its HTTP body also stops a live producer.
     await body.cancel().catch(() => {});
+  }
+}
+
+async function* readEvents<T>(
+  client: KaryonClient, path: string, afterSeq: number, signal?: AbortSignal,
+): AsyncGenerator<T, void, void> {
+  const resp = await requestEvents(client, path, afterSeq, signal);
+  if (!resp.body) return;
+  for await (const frame of readResponseFrames(resp.body)) {
+    if (frame.data.trim()) yield JSON.parse(frame.data) as T;
+  }
+}
+
+async function* followEvents<T extends KaryonEvent | ApprovalEvent>(
+  client: KaryonClient, path: string, cursor: number, opts?: StreamEventsLiveOptions,
+): AsyncGenerator<T, void, void> {
+  const { signal, reconnectDelayMs = 50, maxReconnects = 16 } = opts ?? {};
+  const approvalStream = path === APPROVAL_EVENTS_PATH;
+  let reconnects = 0;
+  while (!signal?.aborted) {
+    let connectedSeed: number | undefined;
+    try {
+      const resp = await requestEvents(client, `${path}?follow=true`, cursor, signal);
+      if (!resp.body) return;
+      connectedSeed = client.activeSeedIndex();
+      for await (const frame of readResponseFrames(resp.body, true)) {
+        if (signal?.aborted) return;
+        // Approval decisions are durable. Replay from the last delivered decision
+        // instead of advancing the cursor past an eviction marker.
+        if (approvalStream && frame.event === "evictionGap") break;
+        if (!frame.data.trim()) continue;
+        const event = JSON.parse(frame.data) as T;
+        if (approvalStream) {
+          if (!Number.isSafeInteger(event?.seq)) throw new SyntaxError("Invalid approval event sequence");
+          if (event.seq <= cursor) continue;
+        }
+        const seq = event.seq > cursor ? event.seq : Number(frame.id);
+        if (Number.isFinite(seq) && seq > cursor) {
+          cursor = seq;
+          reconnects = 0;
+        }
+        yield event;
+      }
+      if ((!approvalStream && client.seedCount() === 1) || reconnects >= maxReconnects) return;
+    } catch (err) {
+      if (signal?.aborted) return;
+      // Setup has already used the election window. Only reconnect established streams.
+      if (connectedSeed === undefined || reconnects >= maxReconnects || (approvalStream && err instanceof SyntaxError)) {
+        throw err;
+      }
+    }
+    reconnects++;
+    // Another request may already have promoted a healthy seed.
+    if (client.activeSeedIndex() === connectedSeed) client.setActiveSeedIndex(connectedSeed + 1);
+    try {
+      await sleep(reconnectDelayMs, signal);
+    } catch (err) {
+      if (signal?.aborted) return;
+      throw err;
+    }
   }
 }
 
@@ -319,41 +427,6 @@ function createNodeTlsFetch(ca: string): SeedFetch {
   };
 }
 
-function dialPtyWebSocketWithCa(
-  baseUrl: string, pathAndQuery: string, headers: Record<string, string>, timeoutMs: number, ca: string,
-): Promise<PtySession> {
-  const url = new URL(baseUrl + pathAndQuery);
-  if (url.protocol === "wss:") url.protocol = "https:";
-  if (url.protocol !== "https:") return dialPtyWebSocket(baseUrl, pathAndQuery, headers, timeoutMs);
-  const key = crypto.randomBytes(16).toString("base64");
-  const expected = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-  return new Promise((resolve, reject) => {
-    const req = https.request(url, {
-      ca, timeout: timeoutMs,
-      headers: { ...headers, Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": key, "Sec-WebSocket-Version": "13" },
-    });
-    req.once("upgrade", (res, socket, head) => {
-      const connection = res.headers.connection?.toLowerCase().split(",").map((token) => token.trim());
-      if (res.statusCode !== 101 || res.headers.upgrade?.toLowerCase() !== "websocket" ||
-          !connection?.includes("upgrade") || res.headers["sec-websocket-accept"] !== expected ||
-          res.headers["sec-websocket-protocol"] || res.headers["sec-websocket-extensions"]) {
-        socket.destroy();
-        reject(new Error("invalid WebSocket upgrade response"));
-        return;
-      }
-      socket.setTimeout(0);
-      resolve(new PtySession(socket, head));
-    });
-    req.once("response", (res) => {
-      res.destroy();
-      reject(new Error(`WebSocket upgrade rejected (HTTP ${res.statusCode})`));
-    });
-    req.once("timeout", () => req.destroy(new Error("WebSocket upgrade timed out")));
-    req.once("error", reject);
-    req.end();
-  });
-}
-
 export class KaryonClient {
   readonly baseUrls: readonly string[];
   private activeSeedIdx = 0;
@@ -371,6 +444,8 @@ export class KaryonClient {
   readonly jobs: JobsApi;
   readonly approvals: ApprovalsApi;
   readonly budgets: BudgetsApi;
+  readonly budgetPools: BudgetsApi;
+  readonly audit: AuditApi;
   readonly services: ServicesApi;
 
   constructor(options: KaryonClientOptions) {
@@ -405,6 +480,8 @@ export class KaryonClient {
     this.jobs = new JobsApi(this);
     this.approvals = new ApprovalsApi(this);
     this.budgets = new BudgetsApi(this);
+    this.budgetPools = this.budgets;
+    this.audit = new AuditApi(this);
     this.services = new ServicesApi(this);
   }
 
@@ -457,11 +534,33 @@ export class KaryonClient {
     return base;
   }
 
-  private async fetchWithFailover(
+  private fetchWithFailover(
     apiPath: string,
     init: RequestInit & { signal: AbortSignal },
     retryable: boolean,
   ): Promise<{ resp: Response; base: string }> {
+    return this.sendToSeeds(retryable, init.signal, (base, signal) =>
+      this.fetchImpl(`${base}${apiPath}`, { ...init, signal }));
+  }
+
+  /** @internal Only the WebSocket handshake may be retried. */
+  async openSocket<T extends PtySession | PortForwardSession>(
+    Session: SessionConstructor<T>,
+    pathAndQuery: string,
+    timeoutMs = this.timeoutMs,
+    signal = new AbortController().signal,
+  ): Promise<T> {
+    const headers = this.defaultHeaders();
+    const { resp } = await this.sendToSeeds(true, signal, (base, attemptSignal) =>
+      dialWebSocket(Session, base, pathAndQuery, headers, timeoutMs, this.clusterCaPem, attemptSignal));
+    return resp;
+  }
+
+  private async sendToSeeds<T extends Response | PtySession | PortForwardSession>(
+    retryable: boolean,
+    signal: AbortSignal,
+    send: (base: string, signal: AbortSignal) => Promise<T>,
+  ): Promise<{ resp: T; base: string }> {
     const deadline = performance.now() + this.failoverBudgetMs;
     const start = this.activeSeedIndex();
     let idx = start;
@@ -469,11 +568,12 @@ export class KaryonClient {
     let retryAfterMs = 0;
     let lastErr: unknown;
     for (let attempt = 0; ; attempt++) {
-      init.signal.throwIfAborted();
+      signal.throwIfAborted();
       const budget = deadline - performance.now();
       if (attempt > 0 && budget <= 0) throw lastErr;
       const base = this.baseUrls[idx];
-      let resp: Response | undefined;
+      let resp: T | undefined;
+      let hint: string | null | undefined;
       // The first request keeps its usual timeout. On retries, limit the wait
       // for headers without cutting off a successful download or event stream.
       const timeout = attempt > 0 ? new AbortController() : undefined;
@@ -481,26 +581,29 @@ export class KaryonClient {
         timeout.abort(new DOMException("failover budget exhausted", "TimeoutError"));
       }, Math.ceil(budget));
       try {
-        const request = timeout ? { ...init, signal: AbortSignal.any([init.signal, timeout.signal]) } : init;
-        resp = await this.fetchImpl(`${base}${apiPath}`, request);
+        resp = await send(base, timeout ? AbortSignal.any([signal, timeout.signal]) : signal);
       } catch (err) {
         if (timeout?.signal.aborted) throw timeout.signal.reason;
-        if (!retryable || init.signal.aborted || err instanceof UnsupportedRequestBody) throw err;
+        if (!retryable || signal.aborted || err instanceof UnsupportedRequestBody) throw err;
         if (err instanceof Error && err.name === "AbortError") throw err;
         if (err instanceof KaryonApiError && !isRetryableStatus(err.status)) throw err;
+        if (err instanceof WebSocketUpgradeError) {
+          if (!isRetryableStatus(err.status)) throw err;
+          hint = err.retryAfter;
+        }
         lastErr = err;
       } finally {
         if (timer) timers.clearTimeout(timer);
       }
       if (resp) {
-        if (!retryable || !isRetryableStatus(resp.status)) {
+        if (!retryable || !("status" in resp) || !isRetryableStatus(resp.status)) {
           this.setActiveSeedIndex(idx);
           return { resp, base };
         }
-        const hint = resp.headers.get("Retry-After");
-        if (hint && /^(?:\d+|\d*\.\d+)$/.test(hint)) {
-          retryAfterMs = Math.max(retryAfterMs, Math.min(Number(hint) * 1_000, 500));
-        }
+        hint = resp.headers.get("Retry-After");
+      }
+      if (hint && /^(?:\d+|\d*\.\d+)$/.test(hint)) {
+        retryAfterMs = Math.max(retryAfterMs, Math.min(Number(hint) * 1_000, 500));
       }
 
       // Retry each other seed immediately. Only back off when the sweep wraps.
@@ -515,15 +618,15 @@ export class KaryonClient {
       const remaining = deadline - performance.now();
       if (delay >= remaining) {
         // Keep the last response for the normal API error parser.
-        await sleep(remaining, init.signal);
+        await sleep(remaining, signal);
         if (resp) return { resp, base };
         throw lastErr;
       }
-      if (resp) {
+      if (resp && "status" in resp) {
         await resp.body?.cancel().catch(() => {});
         lastErr = new KaryonApiError(resp.status, `transient HTTP ${resp.status} from ${base}`);
       }
-      if (delay > 0) await sleep(Math.min(delay, deadline - performance.now()), init.signal);
+      if (delay > 0) await sleep(Math.min(delay, deadline - performance.now()), signal);
     }
   }
 
@@ -647,6 +750,31 @@ export class CapsulesApi {
     );
   }
 
+  forkManyWithKey(
+    parentId: string,
+    idempotencyKey: string,
+    params: ForkManyRequestParams,
+  ): Promise<ForkManyOutcome> {
+    return this.client.requestJson("POST", `/v1/capsules/${encodeURIComponent(parentId)}/fork-many`, {
+      headers: { "Idempotency-Key": idempotencyKey },
+      json: params,
+    });
+  }
+
+  async issueGrant(capsuleId: string, grant: CapabilityGrant): Promise<void> {
+    const resp = await this.client.request("POST", `/v1/capsules/${encodeURIComponent(capsuleId)}/grants`, {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(grant),
+    });
+    await resp.body?.cancel().catch(() => {});
+  }
+
+  async revokeGrant(capsuleId: string, grantId: string): Promise<void> {
+    const path = `/v1/capsules/${encodeURIComponent(capsuleId)}/grants/${encodeURIComponent(grantId)}/revoke`;
+    const resp = await this.client.request("POST", path);
+    await resp.body?.cancel().catch(() => {});
+  }
+
   runTurn(capsuleId: string, prompt: string): Promise<Record<string, unknown>> {
     return this.client.requestJson(
       "POST",
@@ -663,105 +791,21 @@ export class CapsulesApi {
     );
   }
 
-  async *streamEvents(
+  streamEvents(
     capsuleId: string,
     afterSeq: number = 0,
     signal?: AbortSignal,
   ): AsyncGenerator<KaryonEvent, void, void> {
-    const resp = await this.client.request(
-      "GET",
-      `/v1/capsules/${encodeURIComponent(capsuleId)}/events`,
-      {
-        headers: {
-          Accept: "text/event-stream",
-          "Last-Event-ID": String(afterSeq),
-        },
-        signal,
-      },
-    );
-    if (!resp.body) {
-      return;
-    }
-    for await (const frame of readResponseFrames(resp.body)) {
-      if (frame.data.trim().length > 0) {
-        yield JSON.parse(frame.data) as KaryonEvent;
-      }
-    }
+    return readEvents(this.client, `/v1/capsules/${encodeURIComponent(capsuleId)}/events`, afterSeq, signal);
   }
 
-  /**
-   * Streams live pushed events (`?follow=true`) with automatic multi-Server failover and
-   * lossless `Last-Event-ID` resume when the active Server crashes or disconnects mid-stream.
-   */
-  async *streamEventsLive(
+  /** Follow live events with Last-Event-ID resume across seeds. */
+  streamEventsLive(
     capsuleId: string,
     afterSeq: number = 0,
     opts?: StreamEventsLiveOptions,
   ): AsyncGenerator<KaryonEvent, void, void> {
-    let cursor = afterSeq;
-    const maxReconnects = opts?.maxReconnects ?? 16;
-    const reconnectDelayMs = opts?.reconnectDelayMs ?? 50;
-    const apiPath = `/v1/capsules/${encodeURIComponent(capsuleId)}/events?follow=true`;
-    let consecutiveFailures = 0;
-
-    while (!opts?.signal?.aborted) {
-      let connected = false;
-      try {
-        const resp = await this.client.request("GET", apiPath, {
-          headers: {
-            Accept: "text/event-stream",
-            "Last-Event-ID": String(cursor),
-          },
-          signal: opts?.signal,
-          forceFailover: true,
-        });
-        if (!resp.body) {
-          return;
-        }
-        connected = true;
-        consecutiveFailures = 0;
-        for await (const frame of readResponseFrames(resp.body)) {
-          if (opts?.signal?.aborted) {
-            return;
-          }
-          if (frame.data.trim().length === 0) {
-            continue;
-          }
-          const ev = JSON.parse(frame.data) as KaryonEvent;
-          if (typeof ev.seq === "number" && ev.seq > cursor) {
-            cursor = ev.seq;
-          } else if (frame.id) {
-            const parsedId = Number.parseInt(frame.id, 10);
-            if (Number.isFinite(parsedId) && parsedId > cursor) {
-              cursor = parsedId;
-            }
-          }
-          yield ev;
-        }
-        // Stream ended cleanly (e.g. server shutdown / rolling upgrade).
-        if (this.client.seedCount() <= 1 || consecutiveFailures >= maxReconnects) {
-          return;
-        }
-        consecutiveFailures++;
-        this.client.setActiveSeedIndex(this.client.activeSeedIndex() + 1);
-        await sleep(reconnectDelayMs, opts?.signal);
-      } catch (err) {
-        if (opts?.signal?.aborted) {
-          return;
-        }
-        // HTTP setup already used its own failover window. Reconnect only
-        // after losing an established stream.
-        if (!connected || (err instanceof KaryonApiError && !isRetryableStatus(err.status))) {
-          throw err;
-        }
-        consecutiveFailures++;
-        if (consecutiveFailures > maxReconnects) {
-          throw err;
-        }
-        this.client.setActiveSeedIndex(this.client.activeSeedIndex() + 1);
-        await sleep(reconnectDelayMs, opts?.signal);
-      }
-    }
+    return followEvents(this.client, `/v1/capsules/${encodeURIComponent(capsuleId)}/events`, afterSeq, opts);
   }
 
   /**
@@ -776,26 +820,20 @@ export class CapsulesApi {
       params.set("cmd", JSON.stringify(opts.command));
     }
     const pathAndQuery = `/v1/capsules/${encodeURIComponent(capsuleId)}/pty?${params.toString()}`;
-    const headers = this.client.defaultHeaders();
-    const start = this.client.activeSeedIndex();
-    const timeoutMs = opts?.timeoutMs ?? this.client.timeoutMs;
-    let lastErr: unknown;
+    return this.client.openSocket(PtySession, pathAndQuery, opts?.timeoutMs);
+  }
 
-    for (let off = 0; off < this.client.baseUrls.length; off++) {
-      const idx = (start + off) % this.client.baseUrls.length;
-      try {
-        const base = this.client.baseUrls[idx];
-        const sess = this.client.clusterCaPem
-          ? await dialPtyWebSocketWithCa(base, pathAndQuery, headers, timeoutMs, this.client.clusterCaPem)
-          : await dialPtyWebSocket(base, pathAndQuery, headers, timeoutMs);
-        this.client.setActiveSeedIndex(idx);
-        return sess;
-      } catch (err) {
-        lastErr = err;
-        this.client.setActiveSeedIndex(idx + 1);
-      }
+  /** Opens a binary WebSocket tunnel to a TCP port inside the capsule. */
+  async openPortForward(
+    capsuleId: string,
+    remotePort: number,
+    opts?: { signal?: AbortSignal },
+  ): Promise<PortForwardSession> {
+    if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
+      throw new RangeError("remotePort must be an integer between 1 and 65535");
     }
-    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+    const path = `/v1/capsules/${encodeURIComponent(capsuleId)}/port-forward?port=${remotePort}`;
+    return this.client.openSocket(PortForwardSession, path, this.client.timeoutMs, opts?.signal);
   }
 
   release(capsuleId: string): Promise<{ capsuleId: string; released: boolean }> {
@@ -939,17 +977,64 @@ export class ApprovalsApi {
     this.client = client;
   }
 
-  list(jobId?: string): Promise<Record<string, unknown>[]> {
+  list(jobId?: string): Promise<ParkedJobApproval[]> {
     const qs = jobId ? `?jobId=${encodeURIComponent(jobId)}` : "";
     return this.client.requestJson("GET", `/v1/approvals${qs}`);
   }
 
+  park(
+    capsuleId: string,
+    capabilityId: string,
+    scope: GrantScope,
+    jobId?: string | null,
+  ): Promise<ApprovalRequest> {
+    return this.client.requestJson("POST", "/v1/approvals", {
+      json: { capsuleId, capabilityId, scope, jobId: jobId ?? null },
+    });
+  }
+
+  async approve(
+    approvalId: string,
+    opts?: { scopeOverride?: GrantScope | null; expiresAtMs?: number | null },
+  ): Promise<CapabilityGrant> {
+    const { grant } = await this.postApproval(approvalId, opts?.scopeOverride, opts?.expiresAtMs);
+    return grant;
+  }
+
   approveScoped(approvalId: string, scopeOverride?: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.client.requestJson(
-      "POST",
-      `/v1/approvals/${encodeURIComponent(approvalId)}/approve`,
-      { json: { scopeOverride: scopeOverride ?? null } },
-    );
+    return this.postApproval(approvalId, scopeOverride);
+  }
+
+  private postApproval(
+    approvalId: string,
+    scopeOverride?: Record<string, unknown> | null,
+    expiresAtMs?: number | null,
+  ): Promise<{ approval: ApprovalRequest; grant: CapabilityGrant }> {
+    return this.client.requestJson("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/approve`, {
+      json: { scopeOverride: scopeOverride ?? null, expiresAtMs },
+    });
+  }
+
+  deny(approvalId: string): Promise<ApprovalRequest> {
+    return this.client.requestJson("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/deny`);
+  }
+
+  streamEvents(afterSeq = 0, signal?: AbortSignal): AsyncGenerator<ApprovalEvent, void, void> {
+    return readEvents(this.client, APPROVAL_EVENTS_PATH, afterSeq, signal);
+  }
+
+  streamEventsLive(afterSeq = 0, opts?: StreamEventsLiveOptions): AsyncGenerator<ApprovalEvent, void, void> {
+    return followEvents(this.client, APPROVAL_EVENTS_PATH, afterSeq, opts);
+  }
+}
+
+export class BudgetPoolOutcomeUnknown extends Error {
+  readonly poolId: string;
+
+  constructor(poolId: string, cause?: unknown) {
+    super(`Budget pool creation outcome unknown for ${poolId}. Reconcile using the original pool ID and parameters.`, { cause });
+    this.name = "BudgetPoolOutcomeUnknown";
+    this.poolId = poolId;
   }
 }
 
@@ -959,8 +1044,51 @@ export class BudgetsApi {
     this.client = client;
   }
 
-  getPool(poolId: string): Promise<Record<string, unknown>> {
+  /** Reconcile an ambiguous write by pool identity without replaying the POST. */
+  async create(spec: BudgetPoolSpec): Promise<BudgetPoolState> {
+    const requested = { ...spec };
+    let pool: BudgetPoolState;
+    try {
+      pool = await this.client.requestJson("POST", "/v1/budget-pools", { json: requested });
+    } catch (err) {
+      if (err instanceof KaryonApiError && err.status < 500) throw err;
+      try {
+        pool = await this.get(requested.poolId);
+      } catch (cause) {
+        throw new BudgetPoolOutcomeUnknown(requested.poolId, cause);
+      }
+    }
+    if (pool?.poolId !== requested.poolId || pool.namespace !== this.client.namespace) {
+      throw new BudgetPoolOutcomeUnknown(requested.poolId);
+    }
+    if (pool.maxCostMicroUsd !== requested.maxCostMicroUsd || pool.pricingVersion !== requested.pricingVersion) {
+      throw new KaryonApiError(409, "poolId already bound to different creation parameters");
+    }
+    return pool;
+  }
+
+  async get(poolId: string): Promise<BudgetPoolState> {
+    if (!poolId.trim() || poolId === "." || poolId === "..") throw new KaryonApiError(400, "invalid poolId");
     return this.client.requestJson("GET", `/v1/budget-pools/${encodeURIComponent(poolId)}`);
+  }
+
+  getPool(poolId: string): Promise<Record<string, unknown>> {
+    return this.get(poolId);
+  }
+}
+
+export class AuditApi {
+  private readonly client: KaryonClient;
+  constructor(client: KaryonClient) {
+    this.client = client;
+  }
+
+  list(opts?: { afterSeq?: number; limit?: number; verify?: boolean }): Promise<AuditListResponse> {
+    const query = new URLSearchParams();
+    if (opts?.afterSeq !== undefined) query.set("after_seq", String(opts.afterSeq));
+    if (opts?.limit !== undefined) query.set("limit", String(opts.limit));
+    if (opts?.verify !== undefined) query.set("verify", String(opts.verify));
+    return this.client.requestJson("GET", query.size ? `/v1/audit?${query}` : "/v1/audit");
   }
 }
 

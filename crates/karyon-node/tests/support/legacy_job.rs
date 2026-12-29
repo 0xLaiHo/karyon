@@ -346,6 +346,10 @@ impl AgentJobReconciler {
                 stderr,
                 tamper_attempts,
                 mounted_ro_verified: all_mounts_ok,
+                label: None,
+                score: None,
+                metrics: Default::default(),
+                spent_micro_usd: 0,
             });
         }
 

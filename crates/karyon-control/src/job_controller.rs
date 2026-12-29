@@ -1,8 +1,8 @@
 use crate::{
-    CommandOutput, ControlCommand, ControlError, ControlService, JobRunRecord, JobRunStatus,
-    WinnerArchive,
-    job_store::{JobExecution, JobMutation, JobSubmission},
-    reconciler::job::VerifiedWorkspace,
+    CandidateVerification, CommandOutput, ControlCommand, ControlError, ControlService,
+    JobRunRecord, JobRunStatus, WinnerArchive,
+    job_store::{CandidateTurn, JobExecution, JobMutation, JobSubmission},
+    reconciler::job::{VERIFIER_SCORE_FILE, VerifiedWorkspace},
 };
 use futures::future::join_all;
 use karyon_schema::{
@@ -20,6 +20,52 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+
+fn validate_candidate_turn(index: usize, turn: &CandidateTurn) -> Result<(), ControlError> {
+    let invalid =
+        |field: &str| ControlError::BadRequest(format!("invalid candidateTurns[{index}].{field}"));
+    if let Some(label) = &turn.label
+        && (label.trim().is_empty()
+            || label.trim().chars().count() > 128
+            || label.chars().any(char::is_control))
+    {
+        return Err(invalid("label"));
+    }
+    // Custom manifests are resolved on the Node. Only accept a single driver name here.
+    if let Some(driver) = &turn.driver
+        && (driver.is_empty()
+            || driver.len() > 255
+            || driver == "."
+            || driver.contains("..")
+            || !driver
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    {
+        return Err(invalid("driver"));
+    }
+    if let Some(model) = &turn.model
+        && (model.trim().is_empty()
+            || model.chars().count() > 256
+            || model.contains(['\0', '\n', '\r']))
+    {
+        return Err(invalid("model"));
+    }
+    if let Some(args) = &turn.args
+        && (args.len() > 64
+            || args
+                .iter()
+                .any(|arg| arg.len() > 4096 || arg.contains('\0')))
+    {
+        return Err(invalid("args"));
+    }
+    Ok(())
+}
+
+fn beats_current_winner(cand: &CandidateVerification, current: &CandidateVerification) -> bool {
+    // Finite scores sort above unscored passes, even when the score is negative.
+    cand.score > current.score
+        || (cand.score == current.score && cand.candidate_index < current.candidate_index)
+}
 
 fn validate_rel_path(path: &str) -> Result<(), ControlError> {
     if path.is_empty()
@@ -136,8 +182,17 @@ impl ControlService {
         input: JobSubmission,
     ) -> Result<JobRunRecord, ControlError> {
         let req = &input.request;
-        karyon_schema::validate_protected_test_paths(&req.spec.protected_test_paths)
-            .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        let protected =
+            karyon_schema::validate_protected_test_paths(&req.spec.protected_test_paths)
+                .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        if protected
+            .iter()
+            .any(|path| Path::new(path).starts_with(VERIFIER_SCORE_FILE))
+        {
+            return Err(ControlError::BadRequest(format!(
+                "{VERIFIER_SCORE_FILE} is reserved for verifier output"
+            )));
+        }
         if req.spec.verify_command.first().is_none_or(|s| s.is_empty())
             || !(1..=64).contains(&req.candidate_count)
             || (!input.candidate_turns.is_empty()
@@ -154,6 +209,9 @@ impl ControlService {
         }
         for path in input.baseline_files.keys() {
             validate_rel_path(path)?
+        }
+        for (index, turn) in input.candidate_turns.iter().enumerate() {
+            validate_candidate_turn(index, turn)?;
         }
         if let Some(template) = &input.template {
             karyon_schema::validate_capsule_spec(template)
@@ -529,6 +587,9 @@ impl ControlService {
                                         "Complete the job and pass its verification".into()
                                     })
                                 }),
+                                driver: turn.and_then(|t| t.driver.clone()),
+                                model: turn.and_then(|t| t.model.clone()),
+                                args: turn.and_then(|t| t.args.clone()),
                             },
                         )
                     },
@@ -604,14 +665,37 @@ impl ControlService {
                 )
                 .await?;
                 let bytes = self.read_job_artifact(job, cid, index, true).await?;
-                let mut report: VerifiedWorkspace = serde_json::from_slice(&bytes)?;
+                let VerifiedWorkspace {
+                    mut verification,
+                    diff,
+                } = serde_json::from_slice(&bytes)?;
+                if verification.candidate_index != index
+                    || verification.candidate_capsule_id != *cid
+                    || verification.verifier_capsule_id != *verifier
+                {
+                    return Err(ControlError::InvalidState(
+                        "mismatched candidate report".into(),
+                    ));
+                }
+                verification.label = input
+                    .candidate_turns
+                    .get(index)
+                    .and_then(|t| t.label.clone());
+                verification.spent_micro_usd =
+                    self.engine().capsule_spent_micro_usd(&job.namespace, cid)?;
+                verification.passed &=
+                    verification.exit_code == 0 && verification.tamper_attempts.is_empty();
                 if let Some(error) = job.execution.candidate_errors.get(&index) {
-                    report.verification.passed = false;
-                    report.verification.stderr =
-                        format!("candidate Driver: {error}\n{}", report.verification.stderr);
+                    verification.passed = false;
+                    verification.stderr =
+                        format!("candidate Driver: {error}\n{}", verification.stderr);
                 }
                 self.release_capsule(verifier, &job.namespace).await?;
-                if report.verification.passed && job.winning_candidate_index.is_none() {
+                if verification.passed
+                    && job.winning_candidate_index.is_none_or(|winner| {
+                        beats_current_winner(&verification, &job.verifications[winner])
+                    })
+                {
                     job.winning_candidate_index = Some(index);
                     job.winner_archive = Some(WinnerArchive {
                         job_id: job.job_id.clone(),
@@ -620,11 +704,18 @@ impl ControlService {
                         manifest_path: Default::default(),
                         diff_path: Default::default(),
                         workspace_digest: String::new(),
-                        diff: report.diff,
+                        diff,
                     });
                 }
-                let detail = json!({"candidateIndex":index,"passed":report.verification.passed,"tamperAttempts":report.verification.tamper_attempts});
-                job.verifications.push(report.verification);
+                let detail = json!({
+                    "candidateIndex": index,
+                    "passed": verification.passed,
+                    "tamperAttempts": verification.tamper_attempts,
+                    "label": verification.label,
+                    "score": verification.score,
+                    "spentMicroUsd": verification.spent_micro_usd,
+                });
+                job.verifications.push(verification);
                 Ok(("candidateVerified", detail))
             }
             JobRunStatus::Archiving => {

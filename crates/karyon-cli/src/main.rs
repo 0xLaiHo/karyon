@@ -299,6 +299,16 @@ enum Commands {
         #[command(subcommand)]
         action: ApprovalsCmd,
     },
+    /// List or independently verify the governance audit log.
+    Audit {
+        #[command(subcommand)]
+        action: AuditCmd,
+    },
+    /// Create and inspect shared budget pools.
+    Budget {
+        #[command(subcommand)]
+        action: BudgetCmd,
+    },
     /// Durable AgentService management (`karyon service list|get|create|delete`).
     Service {
         #[command(subcommand)]
@@ -632,6 +642,54 @@ enum ApprovalsCmd {
         api_key: Option<String>,
         #[arg(long, default_value = "default")]
         namespace: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// Show recent events, or page forward from an exclusive sequence number.
+    List {
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        #[arg(long)]
+        after_seq: Option<u64>,
+        /// Emit the complete API envelope as compact JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        api: ClusterApiArgs,
+    },
+    /// Recompute the SHA-256 chain from genesis or the archive checkpoint.
+    Verify {
+        /// Verify a JSON export or event array offline instead of contacting Control.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        api: ClusterApiArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum BudgetCmd {
+    /// Create a pool using the current pricing catalog unless overridden.
+    Create {
+        #[arg(long)]
+        pool_id: String,
+        #[arg(long)]
+        max_cost_micro_usd: u64,
+        #[arg(long)]
+        pricing_version: Option<String>,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        #[command(flatten)]
+        api: ClusterApiArgs,
+    },
+    /// Fetch pool balances and outstanding holds.
+    Get {
+        #[arg(long)]
+        pool_id: String,
+        #[command(flatten)]
+        api: ClusterApiArgs,
     },
 }
 
@@ -1049,6 +1107,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             }
         },
+        Commands::Audit { action } => commands::cmd_audit(action).await?,
+        Commands::Budget { action } => commands::cmd_budget(action).await?,
         Commands::Service { action } => match action {
             ServiceCmd::List {
                 api_url,
@@ -2140,6 +2200,7 @@ mod tests {
             namespace: Namespace::new("team-a"),
             node_id: NodeId::new("node-1"),
             parent_id: None,
+            branch_label: None,
             family_baseline_id: "b0".into(),
             generation: 2,
             current_generation_id: "g2".into(),

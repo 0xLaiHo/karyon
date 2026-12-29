@@ -1,0 +1,19 @@
+{
+  "departments": [
+    {
+      "namespace": "finops",
+      "tokenLabel": "finops-ci",
+      "budgetPool": {"poolId": "finops-build", "maxCostMicroUsd": 100000000}
+    },
+    {
+      "namespace": "core-eng",
+      "tokenLabel": "core-eng-ci",
+      "budgetPool": {"poolId": "core-eng-build", "maxCostMicroUsd": 500000000}
+    },
+    {
+      "namespace": "secops",
+      "tokenLabel": "secops-ci",
+      "budgetPool": {"poolId": "secops-build", "maxCostMicroUsd": 250000000}
+    }
+  ]
+}

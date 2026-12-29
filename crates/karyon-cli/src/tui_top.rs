@@ -584,6 +584,7 @@ mod tests {
                 namespace: Namespace::new("team-tui"),
                 node_id: NodeId::new("node-1"),
                 parent_id: None,
+                branch_label: None,
                 family_baseline_id: "base".into(),
                 generation: 2,
                 current_generation_id: "gen2".into(),

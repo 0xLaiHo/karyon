@@ -1,6 +1,6 @@
-use super::KaryonNode;
+use super::{KaryonNode, LiveCapsuleState};
 use crate::NodeError;
-use crate::shim::BROKER_ENV_FILENAME;
+use crate::shim::{BROKER_ENV_FILENAME, CapsuleShim};
 use karyon_broker::Vault;
 use karyon_drivers::manifest::{
     DEFAULT_BROKER_BASE_URL, DEFAULT_CAPSULE_TOKEN_PATH, valid_broker_env_name, valid_capsule_token,
@@ -12,9 +12,66 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const VAULT_LEAK_MESSAGE: &str =
     "refusing to expose host vault credential inside capsule environment or filesystem";
+
+pub(super) struct CandidateDriverOverride {
+    pub driver: Option<String>,
+    pub model: Option<String>,
+    pub args: Option<Vec<String>>,
+}
+
+impl CandidateDriverOverride {
+    fn apply_to(self, mut agent: AgentSpec) -> AgentSpec {
+        if let Some(driver) = self.driver {
+            agent.driver = driver;
+        }
+        if self.model.is_some() {
+            agent.model = self.model;
+        }
+        if let Some(args) = self.args {
+            agent.args = args;
+        }
+        agent
+    }
+}
+
+pub(super) struct WorkloadTurn {
+    pub epoch: Epoch,
+    pub batch_data: bool,
+    pub agent: AgentSpec,
+    candidate_shim: Option<CandidateShim>,
+}
+
+impl WorkloadTurn {
+    pub(super) fn shim(&self, resident: &Arc<CapsuleShim>) -> Arc<CapsuleShim> {
+        self.candidate_shim
+            .as_ref()
+            .map_or(resident, |s| &s.shim)
+            .clone()
+    }
+}
+
+// A detached shim is bound to its bootstrap manifest, and local shims cache their
+// first driver. A different manifest needs its own driver for just this turn.
+struct CandidateShim {
+    shim: Arc<CapsuleShim>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for CandidateShim {
+    fn drop(&mut self) {
+        self.shim.shutdown();
+    }
+}
+
+tokio::task_local! {
+    // Scoped to a synchronous broker refresh. Concurrent turns and token rotations
+    // keep their own destinations and never see this shim's manifest mapping.
+    static CANDIDATE_ENV_DIR: PathBuf;
+}
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct CapsuleBrokerEnvFile {
@@ -71,7 +128,9 @@ impl CapsuleBrokerEnvFile {
     }
 
     pub(super) fn write(&self, dir: &Path) -> io::Result<()> {
-        self.stage(dir)?.persist(dir.join(BROKER_ENV_FILENAME))?;
+        let candidate = CANDIDATE_ENV_DIR.try_with(Clone::clone).ok();
+        let dest = candidate.as_deref().unwrap_or(dir);
+        self.stage(dest)?.persist(dest.join(BROKER_ENV_FILENAME))?;
         Ok(())
     }
 
@@ -254,20 +313,72 @@ impl KaryonNode {
         prompt: &str,
         batch_data: bool,
     ) -> Result<TurnOutput, NodeError> {
+        self.run_workload_driver_with_override(id, epoch, prompt, batch_data, None)
+            .await
+    }
+
+    pub(super) async fn run_workload_driver_with_override(
+        &self,
+        id: &CapsuleId,
+        epoch: Epoch,
+        prompt: &str,
+        batch_data: bool,
+        overrides: Option<CandidateDriverOverride>,
+    ) -> Result<TurnOutput, NodeError> {
         if self.substrate.capsule_cgroup(id).is_none() {
             return Err(NodeError::Shim(
                 "Workload turns require Linux-native Capsule containment".into(),
             ));
         }
-        if self.runtime.get().is_some() {
+        let turn = {
             let caps = self.capsules.read().await;
             let cap = caps
                 .get(id)
                 .ok_or_else(|| NodeError::NotFound(id.0.clone()))?;
-            self.refresh_capsule_broker_env(id, &cap.spec)?;
+            let agent = match overrides {
+                Some(overrides) => overrides.apply_to(cap.spec.agent.clone()),
+                None => cap.spec.agent.clone(),
+            };
+            let candidate_shim = if agent.driver == cap.spec.agent.driver {
+                self.refresh_capsule_broker_env(id, &cap.spec)?;
+                None
+            } else {
+                Some(self.candidate_shim(cap, &agent)?)
+            };
+            WorkloadTurn {
+                epoch,
+                batch_data,
+                agent,
+                candidate_shim,
+            }
+        };
+        self.execute_turn(id, prompt, None, Some(&turn), None).await
+    }
+
+    fn candidate_shim(
+        &self,
+        cap: &LiveCapsuleState,
+        agent: &AgentSpec,
+    ) -> Result<CandidateShim, NodeError> {
+        let id = &cap.handle.capsule_id;
+        let dir = tempfile::tempdir_in(&self.runtime_dir)?;
+        if self.runtime.get().is_some() {
+            let mut effective = cap.spec.clone();
+            effective.agent.clone_from(agent);
+            CANDIDATE_ENV_DIR.sync_scope(dir.path().to_owned(), || {
+                self.refresh_capsule_broker_env(id, &effective)
+            })?;
         }
-        self.execute_turn(id, prompt, None, Some((epoch, batch_data)), None)
-            .await
+        let shim = CapsuleShim::start(
+            id.clone(),
+            cap.namespace.clone(),
+            cap.epoch,
+            cap.handle.branch.workspace_dir.clone(),
+            cap.handle.branch.home_dir.clone(),
+            dir.path(),
+            self.worker_bin.clone(),
+        )?;
+        Ok(CandidateShim { shim, _dir: dir })
     }
 }
 
@@ -289,6 +400,59 @@ pub(super) fn exec_args(agent: &AgentSpec, prompt: &str, batch_data: bool) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_turn_overrides_only_selected_agent_fields() {
+        let parent = AgentSpec {
+            driver: "custom".into(),
+            model: Some("base".into()),
+            args: vec!["--original".into()],
+            session_capable: true,
+        };
+        let child = CandidateDriverOverride {
+            driver: Some("exec".into()),
+            model: Some("alternate".into()),
+            args: Some(vec!["-c".into(), "echo \"$0\"".into()]),
+        }
+        .apply_to(parent.clone());
+        assert_eq!(
+            exec_args(&child, "candidate", false).unwrap(),
+            ["-c", "echo \"$0\"", "candidate"]
+        );
+        assert_eq!(child.model.as_deref(), Some("alternate"));
+        assert!(child.session_capable);
+        let inherited = CandidateDriverOverride {
+            driver: None,
+            model: None,
+            args: Some(Vec::new()),
+        }
+        .apply_to(parent.clone());
+        assert_eq!(inherited.driver, "custom");
+        assert_eq!(inherited.model, parent.model);
+        assert!(inherited.args.is_empty());
+        assert_eq!(parent.args, ["--original"]);
+    }
+
+    #[test]
+    fn candidate_broker_mapping_has_a_private_destination() {
+        let resident = tempfile::tempdir().unwrap();
+        let candidate = tempfile::tempdir().unwrap();
+        let mut file = CapsuleBrokerEnvFile::default();
+        file.env.insert("CUSTOM".into(), "resident".into());
+        file.write(resident.path()).unwrap();
+        file.env.insert("CUSTOM".into(), "candidate".into());
+        CANDIDATE_ENV_DIR
+            .sync_scope(candidate.path().to_owned(), || file.write(resident.path()))
+            .unwrap();
+        assert_eq!(
+            KaryonNode::read_governed_broker_env(candidate.path()).unwrap()["CUSTOM"],
+            "candidate"
+        );
+        assert_eq!(
+            KaryonNode::read_governed_broker_env(resident.path()).unwrap()["CUSTOM"],
+            "resident"
+        );
+    }
 
     #[test]
     fn built_in_drivers_receive_only_their_mapped_token_variables() {

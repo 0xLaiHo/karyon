@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import type net from "node:net";
+import timers from "node:timers";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -12,24 +13,23 @@ export interface OpenPtyOptions {
   timeoutMs?: number;
 }
 
-/**
- * Zero-dependency RFC 6455 WebSocket client session for Karyon interactive PTY
- * endpoints (`/v1/capsules/{id}/pty`). Uses `node:http` / `node:https` Upgrade so
- * custom `Authorization`, `X-Karyon-Namespace`, and `traceparent` headers are sent.
- */
-export class PtySession implements AsyncIterable<Buffer> {
+/** Shared byte stream. Only PTYs can carry text or resize control frames. */
+class WebSocketSession implements AsyncIterable<Buffer> {
   private readonly socket: net.Socket;
+  private readonly allowText: boolean;
   private buffer: Buffer;
+  private fragmented = false;
   private readonly queue: Buffer[] = [];
   private readonly waiters: Array<{
     resolve: (chunk: Buffer | null) => void;
-    reject: (err: Error) => void;
+    reject: (err: unknown) => void;
   }> = [];
   private closed = false;
-  private failure: Error | null = null;
+  private failure?: unknown;
 
-  constructor(socket: net.Socket, initialHead: Buffer) {
+  constructor(socket: net.Socket, initialHead: Buffer, allowText: boolean, signal?: AbortSignal) {
     this.socket = socket;
+    this.allowText = allowText;
     this.buffer = initialHead.length > 0 ? Buffer.from(initialHead) : Buffer.alloc(0);
 
     socket.on("data", (chunk: Buffer) => {
@@ -39,6 +39,16 @@ export class PtySession implements AsyncIterable<Buffer> {
     socket.on("end", () => this.finish());
     socket.on("close", () => this.finish());
     socket.on("error", (err: Error) => this.fail(err));
+
+    if (signal) {
+      const onAbort = () => {
+        this.queue.length = 0;
+        this.fail(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      socket.once("close", () => signal.removeEventListener("abort", onAbort));
+      if (signal.aborted) onAbort();
+    }
 
     if (this.buffer.length > 0) {
       this.drainFrames();
@@ -62,17 +72,18 @@ export class PtySession implements AsyncIterable<Buffer> {
     }
   }
 
-  private fail(err: Error): void {
+  private fail(err: unknown): void {
     if (this.closed) return;
     this.closed = true;
     this.failure = err;
+    this.socket.destroy();
     while (this.waiters.length > 0) {
       this.waiters.shift()!.reject(err);
     }
   }
 
   private drainFrames(): void {
-    while (this.buffer.length >= 2) {
+    while (!this.closed && this.buffer.length >= 2) {
       const b0 = this.buffer[0];
       const b1 = this.buffer[1];
       const opcode = b0 & 0x0f;
@@ -111,7 +122,17 @@ export class PtySession implements AsyncIterable<Buffer> {
       }
       this.buffer = this.buffer.subarray(offset + payloadLen);
 
-      if (opcode === 0x1 || opcode === 0x2) {
+      if (opcode === 0x0 || opcode === 0x1 || opcode === 0x2) {
+        if (opcode === 0x1 && !this.allowText) {
+          this.fail(new Error("expected a binary port-forward frame"));
+          return;
+        }
+        if ((opcode === 0x0) !== this.fragmented) {
+          this.fail(new Error("invalid WebSocket continuation"));
+          return;
+        }
+        // Each fragment carries contiguous stream bytes, even across ping/pong.
+        this.fragmented = (b0 & 0x80) === 0;
         this.pushChunk(payload);
       } else if (opcode === 0x8) {
         this.finish();
@@ -124,9 +145,9 @@ export class PtySession implements AsyncIterable<Buffer> {
     }
   }
 
-  private writeFrame(opcode: number, payload: Buffer): Promise<void> {
+  protected writeFrame(opcode: number, payload: Uint8Array): Promise<void> {
     if (this.closed || this.socket.destroyed) {
-      return Promise.reject(new Error("PTY WebSocket session is closed"));
+      return Promise.reject(new Error("WebSocket session is closed"));
     }
     const mask = crypto.randomBytes(4);
     const len = payload.length;
@@ -165,24 +186,16 @@ export class PtySession implements AsyncIterable<Buffer> {
     });
   }
 
-  /** Sends raw stdin bytes over a masked WebSocket binary frame. */
-  write(data: Uint8Array | string): Promise<void> {
-    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
-    return this.writeFrame(0x02, buf);
+  write(data: Uint8Array): Promise<void> {
+    return this.writeFrame(0x02, data);
   }
 
-  /** Sends a JSON `TIOCSWINSZ` resize control frame over a masked WebSocket text frame. */
-  resize(cols: number, rows: number): Promise<void> {
-    const body = Buffer.from(JSON.stringify({ type: "resize", cols, rows }), "utf8");
-    return this.writeFrame(0x01, body);
-  }
-
-  /** Reads the next output payload chunk, or `null` when the PTY stream closes. */
+  /** Reads the next payload chunk, or `null` when the stream closes. */
   read(): Promise<Buffer | null> {
     if (this.queue.length > 0) {
       return Promise.resolve(this.queue.shift()!);
     }
-    if (this.failure) {
+    if (this.failure !== undefined) {
       return Promise.reject(this.failure);
     }
     if (this.closed) {
@@ -212,14 +225,65 @@ export class PtySession implements AsyncIterable<Buffer> {
   }
 }
 
+export class PtySession extends WebSocketSession {
+  constructor(socket: net.Socket, initialHead: Buffer) {
+    super(socket, initialHead, true);
+  }
+
+  /** Sends raw stdin bytes over a masked WebSocket binary frame. */
+  override write(data: Uint8Array | string): Promise<void> {
+    return super.write(typeof data === "string" ? Buffer.from(data, "utf8") : data);
+  }
+
+  /** Sends a JSON `TIOCSWINSZ` resize control frame over a masked WebSocket text frame. */
+  resize(cols: number, rows: number): Promise<void> {
+    const body = Buffer.from(JSON.stringify({ type: "resize", cols, rows }), "utf8");
+    return this.writeFrame(0x01, body);
+  }
+}
+
+/** A raw TCP tunnel. After the handshake, bytes are never replayed across seeds. */
+export class PortForwardSession extends WebSocketSession {
+  constructor(socket: net.Socket, initialHead: Buffer, signal?: AbortSignal) {
+    super(socket, initialHead, false, signal);
+  }
+}
+
+export class WebSocketUpgradeError extends Error {
+  readonly status: number;
+  readonly retryAfter?: string;
+
+  constructor(status: number, retryAfter?: string) {
+    super(`WebSocket upgrade rejected (HTTP ${status})`);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
 export function dialPtyWebSocket(
   baseUrl: string,
   pathAndQuery: string,
   extraHeaders: Record<string, string>,
   timeoutMs: number,
 ): Promise<PtySession> {
+  return dialWebSocket(PtySession, baseUrl, pathAndQuery, extraHeaders, timeoutMs);
+}
+
+export type SessionConstructor<T> = new (socket: net.Socket, head: Buffer, signal?: AbortSignal) => T;
+
+/** Use HTTP Upgrade so the connection supports cluster CAs and Karyon headers. */
+export function dialWebSocket<T extends PtySession | PortForwardSession>(
+  Session: SessionConstructor<T>,
+  baseUrl: string,
+  pathAndQuery: string,
+  extraHeaders: Record<string, string>,
+  timeoutMs: number,
+  ca?: string,
+  signal?: AbortSignal,
+): Promise<T> {
   const url = new URL(`${baseUrl}${pathAndQuery}`);
-  const isTls = url.protocol === "https:" || url.protocol === "wss:";
+  if (url.protocol === "wss:") url.protocol = "https:";
+  if (url.protocol === "ws:") url.protocol = "http:";
   const secKey = crypto.randomBytes(16).toString("base64");
   const expectedAccept = crypto
     .createHash("sha1")
@@ -235,37 +299,36 @@ export function dialPtyWebSocket(
   };
 
   return new Promise((resolve, reject) => {
-    const reqModule = isTls ? https : http;
-    const req = reqModule.request({
-      hostname: url.hostname,
-      port: url.port ? Number(url.port) : isTls ? 443 : 80,
-      path: `${url.pathname}${url.search}`,
-      method: "GET",
-      headers,
-      timeout: timeoutMs,
-    });
+    const transport = url.protocol === "https:" ? https : http;
+    const options: https.RequestOptions = { headers, ca, signal };
+    const req = transport.request(url, options);
+    const timer = timeoutMs > 0 ? timers.setTimeout(() => {
+      req.destroy(new Error("WebSocket upgrade timed out"));
+    }, timeoutMs) : undefined;
 
-    req.on("upgrade", (res, socket, head) => {
-      const accept = res.headers["sec-websocket-accept"];
-      if (accept !== expectedAccept) {
+    req.once("upgrade", (res, socket, head) => {
+      timers.clearTimeout(timer);
+      const connection = res.headers.connection?.toLowerCase().split(",").map((token) => token.trim());
+      if (res.statusCode !== 101 || res.headers.upgrade?.toLowerCase() !== "websocket" ||
+          !connection?.includes("upgrade") || res.headers["sec-websocket-accept"] !== expectedAccept ||
+          res.headers["sec-websocket-protocol"] || res.headers["sec-websocket-extensions"]) {
         socket.destroy();
-        reject(new Error("invalid Sec-WebSocket-Accept header"));
+        reject(new Error("invalid WebSocket upgrade response"));
         return;
       }
-      resolve(new PtySession(socket, head));
+      socket.setTimeout(0);
+      resolve(new Session(socket, head, signal));
     });
 
-    req.on("response", (res) => {
-      res.resume();
-      reject(new Error(`WebSocket upgrade rejected (HTTP ${res.statusCode ?? 0})`));
+    req.once("response", (res) => {
+      timers.clearTimeout(timer);
+      res.destroy();
+      reject(new WebSocketUpgradeError(res.statusCode ?? 0, res.headers["retry-after"]));
     });
 
-    req.on("timeout", () => {
-      req.destroy(new Error("WebSocket upgrade timed out"));
-    });
-
-    req.on("error", (err) => {
-      reject(err);
+    req.once("error", (err) => {
+      timers.clearTimeout(timer);
+      reject(signal?.aborted ? signal.reason : err);
     });
 
     req.end();

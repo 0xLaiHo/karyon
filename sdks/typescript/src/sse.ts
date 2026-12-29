@@ -10,6 +10,7 @@ export interface SseFrame {
  */
 export async function* parseSseStream(
   stream: ReadableStream<Uint8Array>,
+  flushAtEof = true,
 ): AsyncGenerator<SseFrame, void, void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8");
@@ -63,6 +64,8 @@ export async function* parseSseStream(
       }
     }
 
+    // A live connection can end mid-frame. Resume from the last complete event.
+    if (!flushAtEof) return;
     if (buffer.length > 0) {
       const tail = buffer.replace(/\r$/, "");
       if (tail.startsWith("data:")) {

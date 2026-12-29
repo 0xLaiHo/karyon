@@ -6,7 +6,6 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
-	"time"
 )
 
 func (c *Client) SpawnCapsule(ctx context.Context, spec CapsuleSpec) (*AcquireResponse, error) {
@@ -48,6 +47,29 @@ func (c *Client) ForkCapsuleWithKey(ctx context.Context, parentID, idempotencyKe
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ForkManyCapsulesWithKey forks several children from one sealed parent generation.
+func (c *Client) ForkManyCapsulesWithKey(ctx context.Context, parentID, idempotencyKey string, params ForkManyRequestParams) (*ForkManyOutcome, error) {
+	path := "/v1/capsules/" + url.PathEscape(parentID) + "/fork-many"
+	headers := map[string]string{"Idempotency-Key": idempotencyKey}
+	var out ForkManyOutcome
+	if err := c.doJSON(ctx, http.MethodPost, path, headers, params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// IssueGrant installs a capability grant on a Capsule.
+func (c *Client) IssueGrant(ctx context.Context, capsuleID string, grant CapabilityGrant) error {
+	path := "/v1/capsules/" + url.PathEscape(capsuleID) + "/grants"
+	return c.doJSON(ctx, http.MethodPost, path, nil, grant, nil)
+}
+
+// RevokeGrant revokes a previously issued capability grant.
+func (c *Client) RevokeGrant(ctx context.Context, capsuleID, grantID string) error {
+	path := "/v1/capsules/" + url.PathEscape(capsuleID) + "/grants/" + url.PathEscape(grantID) + "/revoke"
+	return c.doJSON(ctx, http.MethodPost, path, nil, nil, nil)
 }
 
 func (c *Client) RunTurn(ctx context.Context, capsuleID, prompt string) (*TurnResponse, error) {
@@ -94,102 +116,15 @@ func (c *Client) WriteFile(ctx context.Context, capsuleID, relPath string, conte
 // StreamCapsuleEvents connects to GET /v1/capsules/{id}/events with Last-Event-ID
 // and yields decoded KaryonEvents via a Go 1.23+ iter.Seq2 stream.
 func (c *Client) StreamCapsuleEvents(ctx context.Context, capsuleID string, afterSeq uint64) iter.Seq2[KaryonEvent, error] {
-	return func(yield func(KaryonEvent, error) bool) {
-		path := "/v1/capsules/" + url.PathEscape(capsuleID) + "/events"
-		resp, err := c.doRawWithFailover(ctx, http.MethodGet, path, map[string]string{
-			"Accept":        "text/event-stream",
-			"Last-Event-ID": formatAfterSeq(afterSeq),
-		}, nil, true)
-		if err != nil {
-			yield(KaryonEvent{}, err)
-			return
-		}
-		defer resp.Body.Close()
-
-		if err := checkResponse(resp); err != nil {
-			yield(KaryonEvent{}, err)
-			return
-		}
-		for ev, err := range DecodeEventStream(ctx, resp.Body) {
-			if !yield(ev, err) {
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}
+	path := "/v1/capsules/" + url.PathEscape(capsuleID) + "/events"
+	return streamEvents[KaryonEvent](ctx, c, path, afterSeq)
 }
 
 // StreamCapsuleEventsHA opens a long-lived ?follow=true SSE stream that tracks Last-Event-ID
 // and automatically fails over across all configured BaseURLs when a primary server drops.
 func (c *Client) StreamCapsuleEventsHA(ctx context.Context, capsuleID string, afterSeq uint64) iter.Seq2[KaryonEvent, error] {
-	return func(yield func(KaryonEvent, error) bool) {
-		cursor := afterSeq
-		path := "/v1/capsules/" + url.PathEscape(capsuleID) + "/events?follow=true"
-		seeds := c.seeds()
-		maxFailures := len(seeds) * 3
-		if maxFailures < 3 {
-			maxFailures = 3
-		}
-		failures := 0
-
-		for {
-			if ctx.Err() != nil {
-				return
-			}
-			resp, err := c.doRawWithFailover(ctx, http.MethodGet, path, map[string]string{
-				"Accept":        "text/event-stream",
-				"Last-Event-ID": formatAfterSeq(cursor),
-			}, nil, true)
-			if err != nil {
-				failures++
-				if failures >= maxFailures || ctx.Err() != nil {
-					yield(KaryonEvent{}, err)
-					return
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(40 * time.Millisecond):
-				}
-				continue
-			}
-
-			if err := checkResponse(resp); err != nil {
-				_ = resp.Body.Close()
-				yield(KaryonEvent{}, err)
-				return
-			}
-			failures = 0
-			for ev, decErr := range DecodeEventStream(ctx, resp.Body) {
-				if decErr != nil {
-					break
-				}
-				if ev.Seq > cursor {
-					cursor = ev.Seq
-				}
-				if !yield(ev, nil) {
-					_ = resp.Body.Close()
-					return
-				}
-			}
-			_ = resp.Body.Close()
-
-			// Rotate to next seed replica and seamlessly resume from Last-Event-ID = cursor.
-			if len(seeds) > 1 {
-				c.seedMu.RLock()
-				next := (c.activeSeed + 1) % len(seeds)
-				c.seedMu.RUnlock()
-				c.setActiveSeed(next)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(30 * time.Millisecond):
-			}
-		}
-	}
+	path := "/v1/capsules/" + url.PathEscape(capsuleID) + "/events"
+	return followEvents[KaryonEvent](ctx, c, path, afterSeq, false)
 }
 
 func (c *Client) ReleaseCapsule(ctx context.Context, capsuleID string) (*ReleaseResponse, error) {

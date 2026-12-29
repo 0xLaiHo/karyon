@@ -1,0 +1,22 @@
+{
+  "providers": {
+    "anthropic": {
+      "upstreamBaseUrl": "https://llm-gw.corp.internal",
+      "credentialId": "corp-anthropic",
+      "authScheme": "x-api-key",
+      "extraHeaders": {"anthropic-version": "2023-06-01"}
+    },
+    "openai": {
+      "upstreamBaseUrl": "https://llm-gw.corp.internal",
+      "credentialId": "corp-openai",
+      "authScheme": "bearer"
+    }
+  },
+  "routes": {
+    "/v1/messages": {"provider": "anthropic"},
+    "/v1/responses": {"provider": "openai"},
+    "/v1/chat/completions": {"provider": "openai"},
+    "/v1/embeddings": {"provider": "openai"},
+    "/v1/rerank": {"provider": "openai"}
+  }
+}

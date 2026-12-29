@@ -7,7 +7,7 @@ use crate::command::{
 };
 use crate::{ControlError, JobRunRecord, JobRunStatus, ParkedJobApproval};
 use karyon_schema::{
-    ApprovalRequest, ApprovalStatus, BudgetPoolId, BudgetPoolSpec, BudgetPoolState,
+    ApprovalEvent, ApprovalRequest, ApprovalStatus, BudgetPoolId, BudgetPoolSpec, BudgetPoolState,
     BudgetReservationRequest, BudgetSettlementRequest, BudgetSliceId, BudgetSliceLease,
     BudgetSliceLeaseRequest, BudgetSliceReconcileRequest, BudgetSliceReturnRequest,
     BudgetUnknownSpendReportRequest, CapabilityGrant, CapsuleId, CapsuleLifecycle, CapsuleRecord,
@@ -147,6 +147,12 @@ pub struct StateEngine {
     pool_reader: Option<Mutex<Connection>>,
     snapshot_changes: Mutex<incremental::Changes>,
     pub(crate) backup_export: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub(crate) struct AuditPage {
+    pub events: Vec<karyon_schema::GovernanceAuditEvent>,
+    pub checkpoint: Option<AuditChainCheckpoint>,
+    pub verification: Option<Result<String, ControlError>>,
 }
 
 impl StateEngine {
@@ -327,7 +333,8 @@ impl StateEngine {
                 lifecycle TEXT NOT NULL,
                 active_fork_key TEXT,
                 created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
+                updated_at_ms INTEGER NOT NULL,
+                branch_label TEXT
             );
 
             CREATE TABLE IF NOT EXISTS fork_operations (
@@ -351,6 +358,7 @@ impl StateEngine {
                 timings_json TEXT,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
+                branch_label TEXT,
                 PRIMARY KEY (namespace, request_id)
             );
 
@@ -409,6 +417,20 @@ impl StateEngine {
                 ON parked_approvals(namespace, created_at_ms, approval_id);
             CREATE INDEX IF NOT EXISTS idx_parked_approvals_capsule_status
                 ON parked_approvals(capsule_id, status);
+
+            CREATE TABLE IF NOT EXISTS approval_events (
+                seq INTEGER PRIMARY KEY,
+                namespace TEXT NOT NULL,
+                approval_id TEXT NOT NULL,
+                capsule_id TEXT NOT NULL,
+                capability_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_approval_events_ns_seq
+                ON approval_events(namespace, seq);
 
             CREATE TABLE IF NOT EXISTS api_keys (
                 key_id TEXT PRIMARY KEY,
@@ -594,6 +616,21 @@ impl StateEngine {
         )?;
 
         crate::reconciler::service_ledger::initialize(conn)?;
+        // A single Fork's request and storage receipt are separate Raft commands.
+        // Keep the label in the queue until the child can be created atomically.
+        for table in ["capsules", "fork_operations"] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='branch_label')",
+                [table],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN branch_label TEXT"),
+                    [],
+                )?;
+            }
+        }
         for column in ["returning", "node_epoch"] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('budget_slices') WHERE name=?1)",
@@ -746,26 +783,16 @@ impl StateEngine {
         namespace: Option<&Namespace>,
     ) -> Result<Vec<CapsuleRecord>, ControlError> {
         let conn = self.reader()?;
-        let ids: Vec<String> = if let Some(ns) = namespace {
-            let mut stmt = conn.prepare(
-                "SELECT capsule_id FROM capsules WHERE namespace = ?1 ORDER BY created_at_ms ASC",
-            )?;
-            stmt.query_map(params![ns.0], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt =
-                conn.prepare("SELECT capsule_id FROM capsules ORDER BY created_at_ms ASC")?;
-            stmt.query_map([], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let now = self.clock.now_ms();
-        let mut out = Vec::with_capacity(ids.len());
-        for cid in ids {
-            if let Some(rec) = visible_capsule(&conn, &CapsuleId::new(cid), now)? {
-                out.push(rec);
-            }
-        }
-        Ok(out)
+        // Project the whole tree and its effective idle deadlines in a single
+        // snapshot, without two additional SQLite lookups per Capsule.
+        let mut stmt = conn.prepare_cached(&visible_capsules_sql(
+            "(?2 IS NULL OR namespace = ?2) ORDER BY created_at_ms",
+        ))?;
+        let rows = stmt.query_map(
+            params![self.clock.now_ms(), namespace.map(Namespace::as_str)],
+            read_visible_capsule,
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn clock(&self) -> &Arc<dyn Clock> {
@@ -1037,54 +1064,55 @@ impl StateEngine {
         namespace: Option<&Namespace>,
         limit: usize,
     ) -> Result<Vec<karyon_schema::GovernanceAuditEvent>, ControlError> {
-        let conn = self.reader()?;
+        Ok(self.audit_page(namespace, None, limit, false)?.events)
+    }
+
+    /// Read the page and its anchor from one snapshot, even during archive pruning.
+    pub(crate) fn audit_page(
+        &self,
+        namespace: Option<&Namespace>,
+        after_seq: Option<u64>,
+        limit: usize,
+        verify: bool,
+    ) -> Result<AuditPage, ControlError> {
+        let mut conn = self.reader()?;
+        let tx = conn.transaction()?;
+        let checkpoint = read_audit_checkpoint(&tx)?;
+        let cursor = after_seq.unwrap_or(0).min(i64::MAX as u64) as i64;
         let cap = limit.clamp(1, 5_000) as i64;
-        let map_row =
-            |r: &rusqlite::Row<'_>| -> rusqlite::Result<karyon_schema::GovernanceAuditEvent> {
-                let kind_json: String = r.get(5)?;
-                let detail_json: String = r.get(8)?;
-                let kind: karyon_schema::AuditEventKind = serde_json::from_str(&kind_json)
-                    .unwrap_or(karyon_schema::AuditEventKind::GrantIssued);
-                let detail: serde_json::Value =
-                    serde_json::from_str(&detail_json).unwrap_or(serde_json::Value::Null);
-                Ok(karyon_schema::GovernanceAuditEvent {
-                    seq: r.get::<_, i64>(0)?.max(0) as u64,
-                    timestamp_ms: r.get(1)?,
-                    namespace: Namespace::new(r.get::<_, String>(2)?),
-                    capsule_id: r.get::<_, Option<String>>(3)?.map(CapsuleId::new),
-                    actor: r.get(4)?,
-                    kind,
-                    traceparent: r.get(6)?,
-                    subject_fingerprint: r.get(7)?,
-                    detail,
-                    prev_hash: r.get(9)?,
-                    entry_hash: r.get(10)?,
-                })
-            };
-        let mut rows = if let Some(ns) = namespace {
-            let mut stmt = conn.prepare(
-                "SELECT seq, timestamp_ms, namespace, capsule_id, actor, kind,
-                        traceparent, subject_fingerprint, detail_json, prev_hash, entry_hash
-                 FROM audit_events
-                 WHERE namespace = ?1
-                 ORDER BY seq DESC
-                 LIMIT ?2",
-            )?;
-            let mapped = stmt.query_map(params![ns.0, cap], map_row)?;
-            mapped.collect::<Result<Vec<_>, _>>()?
+        let order = if after_seq.is_some() { "ASC" } else { "DESC" };
+        let filter = if namespace.is_some() {
+            "AND namespace = ?3"
         } else {
-            let mut stmt = conn.prepare(
+            ""
+        };
+        let mut events = Vec::new();
+        {
+            let mut stmt = tx.prepare(&format!(
                 "SELECT seq, timestamp_ms, namespace, capsule_id, actor, kind,
                         traceparent, subject_fingerprint, detail_json, prev_hash, entry_hash
-                 FROM audit_events
-                 ORDER BY seq DESC
-                 LIMIT ?1",
-            )?;
-            let mapped = stmt.query_map(params![cap], map_row)?;
-            mapped.collect::<Result<Vec<_>, _>>()?
-        };
-        rows.reverse();
-        Ok(rows)
+                 FROM audit_events WHERE seq > ?1 {filter} ORDER BY seq {order} LIMIT ?2"
+            ))?;
+            let mut rows = match namespace {
+                Some(ns) => stmt.query(params![cursor, cap, ns.0])?,
+                None => stmt.query(params![cursor, cap])?,
+            };
+            while let Some(row) = rows.next()? {
+                events.push(read_audit_event(row)?);
+            }
+        }
+        // With no cursor retain the original API's latest-N, oldest-first semantics.
+        if after_seq.is_none() {
+            events.reverse();
+        }
+        let verification =
+            verify.then(|| verify_live_audit_through(&tx, i64::MAX).map(|(_, head)| head));
+        tx.commit()?;
+        Ok(AuditPage {
+            events,
+            checkpoint,
+            verification,
+        })
     }
 
     pub fn audit_archive_checkpoint(&self) -> Result<Option<AuditChainCheckpoint>, ControlError> {
@@ -1676,6 +1704,48 @@ impl StateEngine {
         })
     }
 
+    pub fn read_approval_events(
+        &self,
+        ns: &Namespace,
+        after_seq: u64,
+    ) -> Result<Vec<ApprovalEvent>, ControlError> {
+        self.read_approval_events_page(ns, after_seq, i64::MAX)
+    }
+
+    pub(crate) fn read_approval_events_page(
+        &self,
+        ns: &Namespace,
+        after_seq: u64,
+        limit: i64,
+    ) -> Result<Vec<ApprovalEvent>, ControlError> {
+        let Ok(after) = i64::try_from(after_seq) else {
+            return Ok(Vec::new());
+        };
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT seq, approval_id, capsule_id, capability_id, kind, json_quote(status),
+                        detail_json, timestamp_ms
+                 FROM approval_events WHERE namespace = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![ns.0, after, limit])?;
+            let mut events = Vec::new();
+            while let Some(row) = rows.next()? {
+                events.push(ApprovalEvent {
+                    seq: row.get(0)?,
+                    approval_id: row.get(1)?,
+                    capsule_id: CapsuleId(row.get(2)?),
+                    namespace: ns.clone(),
+                    capability_id: row.get(3)?,
+                    kind: row.get(4)?,
+                    status: serde_json::from_str(&row.get::<_, String>(5)?)?,
+                    detail: serde_json::from_str(&row.get::<_, String>(6)?)?,
+                    timestamp_ms: row.get(7)?,
+                });
+            }
+            Ok(events)
+        })
+    }
+
     pub fn list_parked_approvals(
         &self,
         caller_ns: &Namespace,
@@ -1864,6 +1934,26 @@ impl StateEngine {
         operation_id: &OperationId,
     ) -> Result<Option<BudgetUnknownSpendRecord>, ControlError> {
         self.with_conn(|db| load_unknown_spend(db, namespace, operation_id))
+    }
+
+    /// Reservation settlements and attributed slice reconciliations both credit
+    /// this counter. Summing their receipts again would double-count spend.
+    pub fn capsule_spent_micro_usd(
+        &self,
+        namespace: &Namespace,
+        capsule_id: &CapsuleId,
+    ) -> Result<u64, ControlError> {
+        let conn = self.reader()?;
+        Ok(conn
+            .query_row(
+                "SELECT b.spent_micro_usd FROM capsule_budgets b
+                 JOIN capsules c ON c.capsule_id = b.capsule_id
+                 WHERE c.namespace = ?1 AND c.capsule_id = ?2",
+                params![namespace.0, capsule_id.0],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default())
     }
 
     /// Returns `(max_cost_micro_usd, spent_micro_usd, held_micro_usd)` for a single Capsule.
@@ -2361,6 +2451,25 @@ fn apply_single_in_tx(
             params_digest,
             preallocated_child_id,
             timeout_ms,
+            None,
+            now_ms,
+        ),
+        ControlCommand::CommitForkIntent {
+            fork_key,
+            parent_id,
+            params_digest,
+            preallocated_child_id,
+            timeout_ms,
+            branch_label,
+        } => apply_enqueue_fork(
+            tx,
+            seq,
+            fork_key,
+            parent_id,
+            params_digest,
+            preallocated_child_id,
+            timeout_ms,
+            branch_label,
             now_ms,
         ),
         ControlCommand::CommitFork { fork_key, receipt } => {
@@ -2371,6 +2480,14 @@ fn apply_single_in_tx(
             params_digest,
             receipt,
         } => apply_commit_fork_many(tx, seq, fork_key, params_digest, *receipt, now_ms),
+        ControlCommand::CommitForkManyWithLabel {
+            fork_key,
+            params_digest,
+            receipt,
+            branch_label,
+        } => commit_fork_many_with_label(
+            tx, seq, fork_key, params_digest, *receipt, branch_label, now_ms,
+        ),
         ControlCommand::ResolveForkManyStage {
             node_id,
             fork_key,
@@ -2534,6 +2651,32 @@ fn apply_single_in_tx(
         } => {
             let approval =
                 decide_approval(tx, &approval_id, &namespace, ApprovalStatus::Denied, now_ms)?;
+            append_approval_event(
+                tx,
+                &approval_id,
+                "approvalDenied",
+                serde_json::json!({}),
+                now_ms,
+            )?;
+            // The audit schema lacks a dedicated denial kind. Distinguish this
+            // decision from revoking an issued grant by action and approval ID.
+            append_audit_in_tx(
+                tx,
+                now_ms,
+                karyon_schema::AuditRecordInput {
+                    namespace,
+                    capsule_id: Some(approval.request.capsule_id.clone()),
+                    actor: "control".into(),
+                    kind: karyon_schema::AuditEventKind::GrantRevoked,
+                    traceparent: None,
+                    subject_fingerprint: Some(approval_id.clone()),
+                    detail: serde_json::json!({
+                        "action": "approvalDenied",
+                        "approvalId": approval_id,
+                        "capabilityId": approval.request.capability_id,
+                    }),
+                },
+            )?;
             Ok(CommandOutput::ApprovalDenied {
                 approval: Box::new(approval),
             })
@@ -2717,6 +2860,24 @@ fn read_audit_checkpoint(db: &Connection) -> Result<Option<AuditChainCheckpoint>
         .optional()?)
 }
 
+fn read_audit_event(
+    r: &rusqlite::Row<'_>,
+) -> Result<karyon_schema::GovernanceAuditEvent, ControlError> {
+    Ok(karyon_schema::GovernanceAuditEvent {
+        seq: r.get(0)?,
+        timestamp_ms: r.get(1)?,
+        namespace: Namespace(r.get(2)?),
+        capsule_id: r.get::<_, Option<String>>(3)?.map(CapsuleId::new),
+        actor: r.get(4)?,
+        kind: serde_json::from_str(&r.get::<_, String>(5)?)?,
+        traceparent: r.get(6)?,
+        subject_fingerprint: r.get(7)?,
+        detail: serde_json::from_str(&r.get::<_, String>(8)?)?,
+        prev_hash: r.get(9)?,
+        entry_hash: r.get(10)?,
+    })
+}
+
 // Stream the prefix so verifying an archive never materializes all its payloads at once.
 fn verify_live_audit_through(
     db: &Connection,
@@ -2732,19 +2893,7 @@ fn verify_live_audit_through(
     let mut rows = stmt.query([through])?;
     let mut count = 0;
     while let Some(r) = rows.next()? {
-        let event = karyon_schema::GovernanceAuditEvent {
-            seq: r.get(0)?,
-            timestamp_ms: r.get(1)?,
-            namespace: Namespace(r.get(2)?),
-            capsule_id: r.get::<_, Option<String>>(3)?.map(CapsuleId::new),
-            actor: r.get(4)?,
-            kind: serde_json::from_str(&r.get::<_, String>(5)?)?,
-            traceparent: r.get(6)?,
-            subject_fingerprint: r.get(7)?,
-            detail: serde_json::from_str(&r.get::<_, String>(8)?)?,
-            prev_hash: r.get(9)?,
-            entry_hash: r.get(10)?,
-        };
+        let event = read_audit_event(r)?;
         let events = std::slice::from_ref(&event);
         match &head {
             None => crate::audit::verify_audit_chain_from_checkpoint(events, checkpoint.as_ref()),
@@ -3183,6 +3332,18 @@ pub(crate) fn apply_commit_fork_many(
     receipt: ForkManyStorageReceipt,
     now_ms: i64,
 ) -> Result<CommandOutput, ControlError> {
+    commit_fork_many_with_label(tx, seq, fork_key, params_digest, receipt, None, now_ms)
+}
+
+fn commit_fork_many_with_label(
+    tx: &Connection,
+    seq: u64,
+    fork_key: ForkKey,
+    params_digest: String,
+    receipt: ForkManyStorageReceipt,
+    branch_label: Option<String>,
+    now_ms: i64,
+) -> Result<CommandOutput, ControlError> {
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM fork_many_stage_aborts WHERE namespace=? AND request_id=?)",
         params![fork_key.namespace.0, fork_key.request_id],
@@ -3287,8 +3448,8 @@ pub(crate) fn apply_commit_fork_many(
             "INSERT INTO capsules (
                 capsule_id, namespace, node_id, parent_id, family_baseline_id, generation,
                 current_generation_id, ancestor_generations_json, epoch, budget_pool_id,
-                lifecycle, active_fork_key, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, NULL, ?11, ?11)",
+                lifecycle, active_fork_key, created_at_ms, updated_at_ms, branch_label
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, NULL, ?11, ?11, ?12)",
             params![
                 child_id.0,
                 parent.namespace.0,
@@ -3301,6 +3462,7 @@ pub(crate) fn apply_commit_fork_many(
                 parent.budget_pool_id.0,
                 lifecycle_to_str(CapsuleLifecycle::Recovering),
                 now_ms,
+                branch_label.as_ref().map(|prefix| format!("{prefix}-{idx}")),
             ],
         )?;
 
@@ -4796,6 +4958,7 @@ pub(crate) fn apply_begin_acquire_capsule(
                                 namespace: namespace.clone(),
                                 node_id: NodeId::new(r.get::<_, String>(1)?),
                                 parent_id: None,
+                                branch_label: None,
                                 family_baseline_id: String::new(),
                                 generation: 0,
                                 current_generation_id: String::new(),
@@ -4964,6 +5127,7 @@ fn apply_enqueue_fork(
     params_digest: String,
     preallocated_child_id: CapsuleId,
     timeout_ms: u64,
+    branch_label: Option<String>,
     now_ms: i64,
 ) -> Result<CommandOutput, ControlError> {
     // 1. Check compound idempotency key `(Namespace, request_id)` FIRST!
@@ -5040,8 +5204,8 @@ fn apply_enqueue_fork(
             namespace, request_id, parent_id, child_id, node_id, budget_pool_id,
             params_digest, queue_pos, timeout_ms, parent_generation, parent_epoch,
             child_epoch, status, decision_seq, ready, error_reason, receipt_json,
-            timings_json, created_at_ms, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL, 'QUEUED', ?10, 0, NULL, NULL, NULL, ?11, ?11)",
+            timings_json, created_at_ms, updated_at_ms, branch_label
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL, 'QUEUED', ?10, 0, NULL, NULL, NULL, ?11, ?11, ?12)",
         params![
             fork_key.namespace.0,
             fork_key.request_id,
@@ -5054,6 +5218,7 @@ fn apply_enqueue_fork(
             timeout_ms as i64,
             seq as i64,
             now_ms,
+            branch_label,
         ],
     )?;
 
@@ -5240,15 +5405,16 @@ fn apply_commit_fork(
         prep_epoch: Option<i64>,
         child_epoch: Option<i64>,
         status: String,
+        branch_label: Option<String>,
     }
 
     let row: Option<PreparedForkRow> = tx
         .query_row(
             "SELECT parent_id, child_id, node_id, budget_pool_id,
-                    parent_generation, parent_epoch, child_epoch, status
+                    parent_generation, parent_epoch, child_epoch, status, branch_label
              FROM fork_operations WHERE namespace = ?1 AND request_id = ?2
              UNION ALL
-             SELECT parent_id, child_id, node_id, budget_pool_id, NULL, NULL, NULL, status
+             SELECT parent_id, child_id, node_id, budget_pool_id, NULL, NULL, NULL, status, NULL
              FROM fork_idempotency_tombstones WHERE namespace = ?1 AND request_id = ?2 LIMIT 1",
             params![fork_key.namespace.0, fork_key.request_id],
             |r| {
@@ -5261,6 +5427,7 @@ fn apply_commit_fork(
                     prep_epoch: r.get(5)?,
                     child_epoch: r.get(6)?,
                     status: r.get(7)?,
+                    branch_label: r.get(8)?,
                 })
             },
         )
@@ -5275,6 +5442,7 @@ fn apply_commit_fork(
         prep_epoch,
         child_epoch,
         status,
+        branch_label,
     } = row.ok_or_else(|| ControlError::NotFound(fork_key.canonical_key()))?;
 
     complete_fork_intents(tx, &fork_key, false)?;
@@ -5368,8 +5536,8 @@ fn apply_commit_fork(
         "INSERT INTO capsules (
             capsule_id, namespace, node_id, parent_id, family_baseline_id, generation,
             current_generation_id, ancestor_generations_json, epoch, budget_pool_id,
-            lifecycle, active_fork_key, created_at_ms, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?11)",
+            lifecycle, active_fork_key, created_at_ms, updated_at_ms, branch_label
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?11, ?12)",
         params![
             child_id.0,
             fork_key.namespace.0,
@@ -5382,6 +5550,7 @@ fn apply_commit_fork(
             pool_id_s,
             lifecycle_to_str(CapsuleLifecycle::Recovering),
             now_ms,
+            branch_label,
         ],
     )?;
 
@@ -5828,12 +5997,20 @@ pub(crate) fn apply_release_capsule(
         params![capsule_id.0],
     )?;
 
-    tx.execute(
-        "UPDATE parked_approvals SET status = 'CANCELLED',
+    // SQLite does not guarantee the order of RETURNING rows. Sort the IDs
+    // before assigning global event sequences so all replicas agree.
+    let mut cancelled = tx
+        .prepare(
+            "UPDATE parked_approvals SET status = 'CANCELLED',
                 request_json = json_set(request_json, '$.status', 'CANCELLED'), updated_at_ms = ?2
-         WHERE capsule_id = ?1 AND status = 'PENDING'",
-        params![capsule_id.0, now_ms],
-    )?;
+         WHERE capsule_id = ?1 AND status = 'PENDING' RETURNING approval_id",
+        )?
+        .query_map(params![capsule_id.0, now_ms], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    cancelled.sort_unstable();
+    for id in cancelled {
+        append_approval_event(tx, &id, "approvalCancelled", serde_json::json!({}), now_ms)?;
+    }
 
     // Abort any uncommitted (QUEUED or PREPARED) Fork operations for this released parent;
     // already-COMMITTED children remain preserved and independent!
@@ -5868,6 +6045,29 @@ pub(crate) fn apply_release_capsule(
         capsule_id,
         aborted_forks: pending,
     })
+}
+
+fn append_approval_event(
+    tx: &Connection,
+    approval_id: &str,
+    kind: &str,
+    detail: serde_json::Value,
+    now_ms: i64,
+) -> Result<(), ControlError> {
+    tx.prepare_cached(
+        "INSERT INTO approval_events (seq, namespace, approval_id, capsule_id, capability_id,
+             kind, status, detail_json, timestamp_ms)
+         SELECT (SELECT COALESCE(MAX(seq), 0) + 1 FROM approval_events),
+                namespace, approval_id, capsule_id, capability_id, ?2, status, ?3, ?4
+         FROM parked_approvals WHERE approval_id = ?1",
+    )?
+    .execute(params![
+        approval_id,
+        kind,
+        serde_json::to_string(&detail)?,
+        now_ms
+    ])?;
+    Ok(())
 }
 
 fn approval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ParkedJobApproval> {
@@ -5993,6 +6193,13 @@ fn apply_park_approval(
             request.approval_id
         )));
     }
+    append_approval_event(
+        tx,
+        &request.approval_id,
+        "approvalParked",
+        serde_json::json!({ "jobId": job_id }),
+        now_ms,
+    )?;
     Ok(CommandOutput::ApprovalParked {
         approval: Box::new(ParkedJobApproval {
             request,
@@ -6050,6 +6257,13 @@ fn apply_approve_approval(
     };
     let (node_id, outbox_intent_id, outbox_operation_id) =
         apply_issue_grant(tx, seq, &grant, now_ms)?;
+    append_approval_event(
+        tx,
+        approval_id,
+        "approvalApproved",
+        serde_json::json!({ "grantId": grant.grant_id }),
+        now_ms,
+    )?;
     Ok(CommandOutput::ApprovalApproved {
         approval: Box::new(approval),
         grant: Box::new(grant),
@@ -6426,52 +6640,72 @@ fn expired_service_cutoff(
         .optional()?)
 }
 
+const CAPSULE_COLUMNS: &str = "capsule_id, namespace, node_id, parent_id, family_baseline_id,
+    generation, current_generation_id, epoch, budget_pool_id, lifecycle, created_at_ms,
+    updated_at_ms, branch_label";
+
+fn read_capsule(r: &rusqlite::Row<'_>) -> rusqlite::Result<CapsuleRecord> {
+    Ok(CapsuleRecord {
+        capsule_id: CapsuleId(r.get(0)?),
+        namespace: Namespace(r.get(1)?),
+        node_id: NodeId(r.get(2)?),
+        parent_id: r.get::<_, Option<String>>(3)?.map(CapsuleId),
+        branch_label: r.get(12)?,
+        family_baseline_id: r.get(4)?,
+        generation: r.get::<_, i64>(5)?.max(0) as u64,
+        current_generation_id: r.get(6)?,
+        epoch: Epoch(r.get::<_, i64>(7)?.max(0) as u64),
+        budget_pool_id: BudgetPoolId(r.get(8)?),
+        lifecycle: str_to_lifecycle(&r.get::<_, String>(9)?),
+        created_at_ms: r.get(10)?,
+        updated_at_ms: r.get(11)?,
+    })
+}
+
+// Only public reads apply clock-based visibility. State machine decisions use
+// the persisted lifecycle from load_capsule.
+fn visible_capsules_sql(predicate: &'static str) -> String {
+    format!(
+        "SELECT {CAPSULE_COLUMNS},
+            (SELECT idle_expires_at_ms FROM service_binding_records
+             WHERE capsule_id = capsules.capsule_id AND active=1 AND idle_sealed=1
+               AND idle_expires_at_ms <= ?1)
+         FROM capsules WHERE {predicate}"
+    )
+}
+
+fn read_visible_capsule(r: &rusqlite::Row<'_>) -> rusqlite::Result<CapsuleRecord> {
+    let mut record = read_capsule(r)?;
+    if record.lifecycle != CapsuleLifecycle::Released
+        && let Some(deadline) = r.get(13)?
+    {
+        record.lifecycle = CapsuleLifecycle::Released;
+        record.updated_at_ms = deadline;
+    }
+    Ok(record)
+}
+
 pub(crate) fn visible_capsule(
     conn: &Connection,
     id: &CapsuleId,
     now: i64,
 ) -> Result<Option<CapsuleRecord>, ControlError> {
-    let mut record = load_capsule(conn, id)?;
-    if let Some(capsule) = &mut record
-        && capsule.lifecycle != CapsuleLifecycle::Released
-        && let Some(deadline) = expired_service_cutoff(conn, id, now)?
-    {
-        capsule.lifecycle = CapsuleLifecycle::Released;
-        capsule.updated_at_ms = deadline;
-    }
-    Ok(record)
+    Ok(conn
+        .prepare_cached(&visible_capsules_sql("capsule_id = ?2"))?
+        .query_row(params![now, id.0], read_visible_capsule)
+        .optional()?)
 }
 
 fn load_capsule(
     conn: &Connection,
     capsule_id: &CapsuleId,
 ) -> Result<Option<CapsuleRecord>, ControlError> {
-    let row = conn
-        .query_row(
-            "SELECT capsule_id, namespace, node_id, parent_id, family_baseline_id, generation,
-                    current_generation_id, epoch, budget_pool_id, lifecycle, created_at_ms, updated_at_ms
-             FROM capsules WHERE capsule_id = ?1",
-            params![capsule_id.0],
-            |r| {
-                let lc_str: String = r.get(9)?;
-                Ok(CapsuleRecord {
-                    capsule_id: CapsuleId::new(r.get::<_, String>(0)?),
-                    namespace: Namespace::new(r.get::<_, String>(1)?),
-                    node_id: NodeId::new(r.get::<_, String>(2)?),
-                    parent_id: r.get::<_, Option<String>>(3)?.map(CapsuleId::new),
-                    family_baseline_id: r.get(4)?,
-                    generation: r.get::<_, i64>(5)?.max(0) as u64,
-                    current_generation_id: r.get(6)?,
-                    epoch: Epoch(r.get::<_, i64>(7)?.max(0) as u64),
-                    budget_pool_id: BudgetPoolId::new(r.get::<_, String>(8)?),
-                    lifecycle: str_to_lifecycle(&lc_str),
-                    created_at_ms: r.get(10)?,
-                    updated_at_ms: r.get(11)?,
-                })
-            },
-        )
-        .optional()?;
-    Ok(row)
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT {CAPSULE_COLUMNS} FROM capsules WHERE capsule_id = ?1"
+        ))?
+        .query_row(params![capsule_id.0], read_capsule)
+        .optional()?)
 }
 
 fn load_fork_outcome(
@@ -6584,5 +6818,100 @@ fn str_to_fork_status(s: &str) -> ForkDecisionStatus {
         "PREPARED" => ForkDecisionStatus::Prepared,
         "COMMITTED" => ForkDecisionStatus::Committed,
         _ => ForkDecisionStatus::Aborted,
+    }
+}
+
+#[cfg(test)]
+mod approval_projection_tests {
+    use super::*;
+
+    #[test]
+    fn approval_events_are_transactional_ordered_and_snapshotted() -> Result<(), ControlError> {
+        let dir = tempfile::tempdir()?;
+        let clock = Arc::new(karyon_schema::ManualTestClock::new(99_999));
+        let db = StateEngine::open(&dir.path().join("db"), clock.clone())?;
+        let ns = Namespace::new("ops");
+        let capsule = CapsuleId::new("guest");
+        db.apply(ControlCommand::RegisterCapsule {
+            capsule_id: capsule.clone(),
+            namespace: ns.clone(),
+            node_id: NodeId::new("node"),
+            budget_pool_id: BudgetPoolId::new("pool"),
+            family_baseline_id: "base".into(),
+            initial_generation_id: "gen".into(),
+            epoch: Epoch(1),
+        })?;
+        let park = |id: &str| ControlCommand::ParkApproval {
+            approval_id: id.into(),
+            capsule_id: capsule.clone(),
+            namespace: ns.clone(),
+            capability_id: "mcp:ops.alert".into(),
+            scope: GrantScope::Generic {
+                resource: "ops.alert".into(),
+                actions: vec!["tools/call".into()],
+            },
+            job_id: None,
+        };
+        let deny = ControlCommand::DenyApproval {
+            approval_id: "b".into(),
+            namespace: ns.clone(),
+        };
+        let release = ControlCommand::ReleaseCapsule {
+            capsule_id: capsule.clone(),
+            namespace: ns.clone(),
+        };
+        let entries = [
+            (park("c"), 10),
+            (park("b"), 11),
+            (park("b"), 12),
+            (park("a"), 13),
+            (deny.clone(), 14),
+            (deny, 15),
+            (release.clone(), 16),
+            (release, 17),
+        ];
+        let results = db.apply_batch_deterministic(&entries, None, None)?;
+        for (index, result) in results.into_iter().enumerate() {
+            if matches!(index, 2 | 5) {
+                assert!(matches!(result, Err(ControlError::Conflict(_))));
+            } else {
+                result?;
+            }
+        }
+
+        let events = db.read_approval_events(&ns, 0)?;
+        assert_eq!(
+            events
+                .iter()
+                .map(|ev| (
+                    ev.seq,
+                    ev.approval_id.as_str(),
+                    ev.kind.as_str(),
+                    ev.timestamp_ms
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (1, "c", "approvalParked", 10),
+                (2, "b", "approvalParked", 11),
+                (3, "a", "approvalParked", 13),
+                (4, "b", "approvalDenied", 14),
+                (5, "a", "approvalCancelled", 16),
+                (6, "c", "approvalCancelled", 16),
+            ]
+        );
+        assert_eq!(events[3].status, ApprovalStatus::Denied);
+        assert_eq!(events[4].status, ApprovalStatus::Cancelled);
+        assert!(
+            db.read_approval_events(&Namespace::new("other"), 0)?
+                .is_empty()
+        );
+        let restored = StateEngine::open(&dir.path().join("restored"), clock)?;
+        restored.install_zstd_snapshot(&db.export_zstd_snapshot()?)?;
+        assert_eq!(restored.read_approval_events(&ns, 3)?, events[3..]);
+        let audit = restored.list_audit_events(Some(&ns), 10)?;
+        assert_eq!(audit[0].detail["action"], "approvalDenied");
+        assert_eq!(audit[0].detail["approvalId"], "b");
+        assert_eq!(restored.verify_audit_log()?.0, 1);
+        Ok(())
     }
 }

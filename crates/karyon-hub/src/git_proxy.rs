@@ -1,15 +1,20 @@
 use crate::HubError;
 use crate::grants::GrantManager;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use karyon_schema::{CapsuleId, Epoch, Namespace, OperationId};
+use reqwest::{Client, Url, header};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,13 +40,144 @@ impl GitObjectFormat {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Legacy local repository registration. Keep its public fields source-compatible.
+#[derive(Clone)]
 pub struct GitRemoteConfig {
     pub canonical_repo: String,
     pub bare_repo_path: PathBuf,
     pub object_format: GitObjectFormat,
     /// Host-only upstream secret (kept strictly on outbound host leg; NEVER returned to guest).
     pub host_auth_secret: Option<String>,
+}
+
+impl std::fmt::Debug for GitRemoteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitRemoteConfig")
+            .field("canonical_repo", &self.canonical_repo)
+            .field("bare_repo_path", &self.bare_repo_path)
+            .field("object_format", &self.object_format)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GitRemoteConfig {
+    pub fn target(&self) -> GitUpstreamTarget {
+        GitUpstreamTarget::LocalBare(self.bare_repo_path.clone())
+    }
+}
+
+pub trait HostSecretResolver: Send + Sync {
+    /// Resolve the current credential inside the bound Capsule's namespace on the host.
+    fn resolve_git_secret(
+        &self,
+        namespace: &Namespace,
+        credential_id: &str,
+    ) -> Result<Option<String>, HubError>;
+}
+
+impl<F> HostSecretResolver for F
+where
+    F: Fn(&Namespace, &str) -> Result<Option<String>, HubError> + Send + Sync,
+{
+    fn resolve_git_secret(&self, ns: &Namespace, id: &str) -> Result<Option<String>, HubError> {
+        self(ns, id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHttpAuthScheme {
+    #[default]
+    Basic,
+    Bearer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitUpstreamTarget {
+    LocalBare(PathBuf),
+    RemoteHttps {
+        url: String,
+        vault_credential_id: Option<String>,
+        username: Option<String>,
+        auth_scheme: GitHttpAuthScheme,
+        ca_cert_path: Option<PathBuf>,
+        allow_private_network: bool,
+    },
+}
+
+struct RegisteredRemote {
+    object_format: GitObjectFormat,
+    target: GitUpstreamTarget,
+    host_auth_secret: Option<Zeroizing<String>>,
+    client: PinnedHttpsPool,
+}
+
+/// One pool per immutable upstream URL. Never cache credentials in the client.
+#[derive(Default)]
+pub(crate) struct PinnedHttpsPool(Mutex<Option<PinnedClient>>);
+
+struct PinnedClient {
+    pinned: SocketAddr,
+    ca: Option<Vec<u8>>,
+    client: Client,
+}
+
+fn is_pem(bytes: &[u8]) -> bool {
+    const BEGIN_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    bytes.windows(BEGIN_CERT.len()).any(|w| w == BEGIN_CERT)
+}
+
+impl PinnedHttpsPool {
+    /// Pool only connections to the revalidated address with the same TLS trust
+    /// material. Credentials are always resolved separately and set per request.
+    pub(crate) fn https_client(
+        &self,
+        host: &str,
+        pinned: SocketAddr,
+        ca_path: Option<&Path>,
+    ) -> Result<Client, HubError> {
+        let ca = ca_path.map(std::fs::read).transpose()?;
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.as_ref()
+            && cached.pinned == pinned
+            && cached.ca == ca
+        {
+            return Ok(cached.client.clone());
+        }
+        let mut builder = Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .resolve(host, pinned)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(REQUEST_TIMEOUT);
+        if let Some(data) = &ca {
+            let invalid_ca = || HubError::Git("invalid Git HTTPS CA certificate".into());
+            let certs = if is_pem(data) {
+                reqwest::Certificate::from_pem_bundle(data).map_err(|_| invalid_ca())?
+            } else {
+                vec![reqwest::Certificate::from_der(data).map_err(|_| invalid_ca())?]
+            };
+            if certs.is_empty() {
+                return Err(invalid_ca());
+            }
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder
+            .build()
+            .map_err(|_| HubError::Git("cannot configure Git HTTPS client".into()))?;
+        *cache = Some(PinnedClient {
+            pinned,
+            ca,
+            client: client.clone(),
+        });
+        Ok(client)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,13 +363,7 @@ pub fn parse_receive_pack_request(
                 "invalid no-op receive-pack command (zero -> zero)".into(),
             ));
         }
-        if !full_ref.starts_with("refs/")
-            || full_ref.contains("..")
-            || full_ref.contains("@{")
-            || full_ref
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-        {
+        if !valid_full_ref(full_ref) {
             return Err(HubError::Protocol(format!("invalid git ref '{full_ref}'")));
         }
         if !seen_refs.insert(full_ref.to_owned()) {
@@ -285,37 +415,111 @@ pub fn encode_receive_pack_request(cmds: &[(&str, &str, &str)], packfile: &[u8])
     out
 }
 
+fn valid_full_ref(name: &str) -> bool {
+    name.starts_with("refs/")
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.ends_with('.')
+        && !name.contains(['~', '^', ':', '?', '*', '[', '\\'])
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+/// Consume a Git v0 pkt-line. Only a real flush returns None, never EOF.
+fn read_packet<'a>(data: &mut &'a [u8]) -> Result<Option<&'a [u8]>, HubError> {
+    let invalid = || HubError::Protocol("invalid or truncated Git pkt-line".into());
+    let header = data.get(..4).ok_or_else(invalid)?;
+    if !header.iter().all(u8::is_ascii_hexdigit) {
+        return Err(invalid());
+    }
+    let len = usize::from_str_radix(std::str::from_utf8(header).map_err(|_| invalid())?, 16)
+        .map_err(|_| invalid())?;
+    if len == 0 {
+        *data = &data[4..];
+        return Ok(None);
+    }
+    let payload = data.get(4..len).ok_or_else(invalid)?;
+    *data = &data[len..];
+    Ok(Some(payload))
+}
+
+/// Parse a complete Smart-HTTP advertisement. A truncated list cannot prove deletion.
+pub fn parse_info_refs_advertisement(
+    mut body: &[u8],
+    object_format: GitObjectFormat,
+) -> Result<HashMap<String, String>, HubError> {
+    let invalid = || HubError::Protocol("invalid git-receive-pack advertisement".into());
+    if read_packet(&mut body)? != Some(b"# service=git-receive-pack\n")
+        || read_packet(&mut body)?.is_some()
+    {
+        return Err(invalid());
+    }
+    let mut refs = HashMap::new();
+    let mut sentinel = false;
+    while let Some(payload) = read_packet(&mut body)? {
+        let line = payload.split(|&b| b == 0).next().ok_or_else(invalid)?;
+        let line = std::str::from_utf8(line)
+            .map_err(|_| invalid())?
+            .trim_end_matches(['\r', '\n']);
+        let (oid, name) = line.split_once(' ').ok_or_else(invalid)?;
+        if oid == "shallow" && object_format.is_valid_oid(name) {
+            continue;
+        }
+        if !object_format.is_valid_oid(oid) {
+            return Err(invalid());
+        }
+        if name == "capabilities^{}" && oid == object_format.zero_oid() && !sentinel {
+            sentinel = true;
+            continue;
+        }
+        if oid.bytes().all(|b| b == b'0') {
+            return Err(invalid());
+        }
+        if name.ends_with("^{}") || name == ".have" {
+            continue;
+        }
+        if !(name == "HEAD" || valid_full_ref(name))
+            || refs
+                .insert(name.to_owned(), oid.to_ascii_lowercase())
+                .is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    if !body.is_empty() || refs.is_empty() != sentinel {
+        return Err(invalid());
+    }
+    Ok(refs)
+}
+
 type PerRefReportMap = HashMap<String, Result<(), String>>;
 
 /// Parses standard Git `report-status` pkt-line output into `(unpack_ok, per_ref_ok_map)`.
-fn parse_report_status(reply: &[u8]) -> Result<(bool, PerRefReportMap), HubError> {
-    if reply.is_empty() {
-        return Err(HubError::Protocol("empty git-receive-pack report-status".into()));
+fn parse_report_status(mut reply: &[u8]) -> Result<(bool, PerRefReportMap), HubError> {
+    // Real Git clients negotiate side-band-64k. Channel 1 carries the nested
+    // report-status stream, which can straddle packets. Preserve the wire reply.
+    let mut report = Vec::new();
+    if matches!(reply.get(4), Some(1..=3)) {
+        while let Some(packet) = read_packet(&mut reply)? {
+            match packet {
+                [1, data @ ..] => report.extend_from_slice(data),
+                [2, ..] => {}
+                _ => return Err(HubError::Protocol("invalid or fatal Git sideband".into())),
+            }
+        }
+        if !reply.is_empty() {
+            return Err(HubError::Protocol("trailing Git sideband data".into()));
+        }
     }
-    let mut pos = 0usize;
+    let mut status = if report.is_empty() { reply } else { &report };
     let mut unpack_ok = None;
     let mut per_ref = HashMap::new();
-    let mut saw_flush = false;
-
-    while pos < reply.len() {
-        if pos + 4 > reply.len() {
-            return Err(HubError::Protocol("truncated report-status pkt-line".into()));
-        }
-        let len_hex = std::str::from_utf8(&reply[pos..pos + 4])
-            .map_err(|_| HubError::Protocol("non-UTF8 report-status length".into()))?;
-        let pkt_len = usize::from_str_radix(len_hex, 16)
-            .map_err(|_| HubError::Protocol(format!("invalid report-status len '{len_hex}'")))?;
-        if pkt_len == 0 {
-            saw_flush = true;
-            break;
-        }
-        if pkt_len < 4 || pos + pkt_len > reply.len() {
-            return Err(HubError::Protocol("corrupt report-status pkt-line length".into()));
-        }
-        let line = std::str::from_utf8(&reply[pos + 4..pos + pkt_len])
+    while let Some(packet) = read_packet(&mut status)? {
+        let line = std::str::from_utf8(packet)
             .map_err(|_| HubError::Protocol("non-UTF8 report-status payload".into()))?
             .trim_end_matches(['\r', '\n']);
-        pos += pkt_len;
 
         if let Some(rest) = line.strip_prefix("unpack ") {
             unpack_ok = Some(rest == "ok");
@@ -330,15 +534,279 @@ fn parse_report_status(reply: &[u8]) -> Result<(bool, PerRefReportMap), HubError
         }
     }
 
-    if !saw_flush {
-        return Err(HubError::Protocol(
-            "report-status missing terminating flush-pkt".into(),
-        ));
+    if !status.is_empty() {
+        return Err(HubError::Protocol("trailing report-status data".into()));
     }
     let Some(u_ok) = unpack_ok else {
-        return Err(HubError::Protocol("report-status missing unpack line".into()));
+        return Err(HubError::Protocol(
+            "report-status missing unpack line".into(),
+        ));
     };
     Ok((u_ok, per_ref))
+}
+
+const MAX_GIT_RESPONSE: usize = 16 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn allowed_address(ip: IpAddr, private: bool) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a != 0
+                && a < 224
+                && !v4.is_link_local()
+                && !v4.is_documentation()
+                && (private
+                    || !(v4.is_loopback()
+                        || v4.is_private()
+                        || (a == 100 && (64..128).contains(&b))))
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, ..] = v6.segments();
+            let documentation = (a, b) == (0x2001, 0xdb8) || (a == 0x3fff && b < 0x1000);
+            !(v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || documentation)
+                && (private || !(v6.is_loopback() || v6.is_unique_local()))
+        }
+    }
+}
+
+pub(crate) fn validate_https_url(raw: &str, private: bool) -> Result<(Url, SocketAddr), HubError> {
+    let invalid = || HubError::Git("invalid Git HTTPS URL".into());
+    let authority = raw
+        .strip_prefix("https://")
+        .and_then(|s| s.split('/').next())
+        .ok_or_else(invalid)?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid());
+    }
+    let url = Url::parse(raw).map_err(|_| invalid())?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(invalid());
+    }
+    let host = url.host_str().ok_or_else(invalid)?.trim_matches(['[', ']']);
+    if let Some(domain) = url.domain() {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        if domain.len() > 253
+            || domain.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        {
+            return Err(invalid());
+        }
+    }
+    let dns_error = || HubError::Git("cannot resolve Git HTTPS host".into());
+    let mut addresses = (host, url.port_or_known_default().ok_or_else(invalid)?)
+        .to_socket_addrs()
+        .map_err(|_| dns_error())?;
+    let first = addresses.next().ok_or_else(dns_error)?;
+    if !allowed_address(first.ip(), private) || addresses.any(|a| !allowed_address(a.ip(), private))
+    {
+        return Err(HubError::Git(
+            "Git HTTPS address blocked by network policy".into(),
+        ));
+    }
+    Ok((url, first))
+}
+
+/// A credential lives only for one host operation. Do not expose the resolver's
+/// diagnostics, the HTTP error body or the authenticated subprocess's stderr.
+struct GitAuth {
+    secret: Zeroizing<String>,
+    basic: Zeroizing<String>,
+    header: Zeroizing<String>,
+}
+
+fn basic_token(username: &str, secret: &str) -> Zeroizing<String> {
+    let plain = Zeroizing::new(format!("{username}:{secret}"));
+    Zeroizing::new(STANDARD.encode(plain.as_bytes()))
+}
+
+impl GitAuth {
+    fn new(
+        secret: Zeroizing<String>,
+        username: Option<&str>,
+        scheme: GitHttpAuthScheme,
+    ) -> Result<Self, HubError> {
+        if secret.is_empty() || secret.chars().any(char::is_control) {
+            return Err(HubError::Git("invalid Git HTTPS credential".into()));
+        }
+        let basic = basic_token(username.unwrap_or("x-access-token"), &secret);
+        let header = Zeroizing::new(match scheme {
+            GitHttpAuthScheme::Basic => format!("Basic {}", basic.as_str()),
+            GitHttpAuthScheme::Bearer => format!("Bearer {}", secret.as_str()),
+        });
+        Ok(Self {
+            secret,
+            basic,
+            header,
+        })
+    }
+
+    fn scrub(&self, bytes: &mut [u8]) {
+        // Preserve packet lengths and arbitrary binary bytes. Replace the longer
+        // encoding first in case the raw credential occurs within it.
+        mask_bytes(bytes, self.basic.as_bytes());
+        mask_bytes(bytes, self.secret.as_bytes());
+    }
+}
+
+fn mask_bytes(bytes: &mut [u8], needle: &[u8]) {
+    if needle.is_empty() {
+        return;
+    }
+    let mut rest = bytes;
+    while let Some(index) = rest.windows(needle.len()).position(|w| w == needle) {
+        rest[index..index + needle.len()].fill(if needle[0] == b'*' { b'#' } else { b'*' });
+        rest = &mut rest[index + needle.len()..];
+    }
+}
+
+fn scrub_local_reply(reply: &mut [u8], secret: Option<&str>) {
+    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+        mask_bytes(reply, basic_token("x-access-token", secret).as_bytes());
+        mask_bytes(reply, secret.as_bytes());
+    }
+}
+
+/// One lazy I/O thread per guard. Synchronous callers may already be inside Tokio,
+/// so the worker owns the runtime and drives the pooled connections between calls.
+struct HttpsWorker {
+    handle: tokio::runtime::Handle,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl HttpsWorker {
+    fn start() -> Result<Self, std::io::Error> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let handle = runtime.handle().clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("git-https".into())
+            .spawn(move || {
+                let _ = runtime.block_on(stopped);
+            })?;
+        Ok(Self {
+            handle,
+            _stop: stop,
+        })
+    }
+}
+
+struct HttpsSession<'a> {
+    url: &'a str,
+    pinned: SocketAddr,
+    host: String,
+    ca_cert_path: Option<&'a Path>,
+    client: Client,
+    worker: &'a HttpsWorker,
+    auth: Option<GitAuth>,
+}
+
+impl HttpsSession<'_> {
+    fn receive_pack(&self, body: Option<&[u8]>) -> Result<Vec<u8>, HubError> {
+        let mut request = match body {
+            Some(bytes) => self
+                .client
+                .post(format!("{}/git-receive-pack", self.url))
+                .header(
+                    header::CONTENT_TYPE,
+                    "application/x-git-receive-pack-request",
+                )
+                .header(header::ACCEPT, "application/x-git-receive-pack-result")
+                .body(bytes.to_vec()),
+            None => self
+                .client
+                .get(format!("{}/info/refs?service=git-receive-pack", self.url))
+                .header(
+                    header::ACCEPT,
+                    "application/x-git-receive-pack-advertisement",
+                ),
+        };
+        if let Some(auth) = &self.auth {
+            let mut value = header::HeaderValue::from_str(&auth.header)
+                .map_err(|_| HubError::Git("invalid Git authorization header".into()))?;
+            value.set_sensitive(true);
+            request = request.header(header::AUTHORIZATION, value);
+        }
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        self.worker.handle.spawn(async move {
+            let _ = send.send(Self::send_request(request).await);
+        });
+        let mut reply = recv
+            .recv()
+            .map_err(|_| HubError::Git("Git HTTPS worker failed".into()))??;
+        if let Some(auth) = &self.auth {
+            auth.scrub(&mut reply);
+        }
+        Ok(reply)
+    }
+
+    async fn send_request(request: reqwest::RequestBuilder) -> Result<Vec<u8>, HubError> {
+        let transport_error = |_| HubError::Git("Git HTTPS transport failure".into());
+        let mut response = request.send().await.map_err(transport_error)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(HubError::Git(format!(
+                "Git HTTPS returned HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let mut reply = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if chunk.len() > MAX_GIT_RESPONSE - reply.len() {
+                return Err(HubError::Git("Git HTTPS response too large".into()));
+            }
+            reply.extend_from_slice(&chunk);
+        }
+        Ok(reply)
+    }
+}
+
+enum Upstream<'a> {
+    Local(&'a Path, Option<&'a str>),
+    Https(HttpsSession<'a>),
+}
+
+impl Upstream<'_> {
+    fn refs(&self, format: GitObjectFormat) -> Result<HashMap<String, String>, HubError> {
+        match self {
+            Self::Local(path, _) => run_git_ls_remote(path),
+            Self::Https(session) => {
+                parse_info_refs_advertisement(&session.receive_pack(None)?, format)
+            }
+        }
+    }
+
+    fn push(&self, body: &[u8]) -> Result<Vec<u8>, HubError> {
+        match self {
+            Self::Local(path, secret) => {
+                let mut reply = run_git_receive_pack(path, body)?;
+                scrub_local_reply(&mut reply, *secret);
+                Ok(reply)
+            }
+            Self::Https(session) => session.receive_pack(Some(body)),
+        }
+    }
 }
 
 /// Host-side zero-token Git Smart-HTTP proxy guard & durable reconciliation store
@@ -350,12 +818,14 @@ fn parse_report_status(reply: &[u8]) -> Result<(bool, PerRefReportMap), HubError
 ///   graph (`git merge-base --is-ancestor`), never trusting caller flags.
 /// - Persists durable operation & ref journal in SQLite `WAL FULL`, pauses auto-retry & takeover
 ///   for ambiguous `Unknown` refs across restarts (even under new `op_id` or higher `Epoch`), and
-///   reconciles via host-side `git ls-remote`.
+///   reconciles via host-side `git ls-remote` or authenticated HTTPS ref discovery.
 pub struct GitSmartHttpGuard {
     db_path: PathBuf,
     conn: Mutex<Connection>,
     grants: Arc<GrantManager>,
-    remotes: RwLock<HashMap<String, GitRemoteConfig>>,
+    remotes: RwLock<HashMap<String, Arc<RegisteredRemote>>>,
+    secret_resolver: RwLock<Option<Arc<dyn HostSecretResolver>>>,
+    https_worker: std::sync::OnceLock<Result<HttpsWorker, std::io::Error>>,
     /// Serializes final authorization check + dispatch transition against concurrent revocations.
     dispatch_gate: Mutex<()>,
     next_fault: Mutex<GitRemoteFault>,
@@ -406,6 +876,15 @@ impl GitSmartHttpGuard {
 
             CREATE INDEX IF NOT EXISTS idx_git_unknown_refs
                 ON git_operation_refs(repo, full_ref, ref_status);
+
+            -- A previous process may have exited after sending the POST but
+            -- before recording the acknowledgement. Never replay that write.
+            BEGIN IMMEDIATE;
+            UPDATE git_operation_refs SET ref_status = 'UNKNOWN'
+                WHERE ref_status = 'PENDING';
+            UPDATE git_operations SET status = 'UNKNOWN', detail = 'interrupted during dispatch'
+                WHERE status = 'PENDING';
+            COMMIT;
             ",
         )
         .map_err(|e| HubError::Storage(format!("init git guard schema: {e}")))?;
@@ -415,6 +894,8 @@ impl GitSmartHttpGuard {
             conn: Mutex::new(conn),
             grants,
             remotes: RwLock::new(HashMap::new()),
+            secret_resolver: RwLock::new(None),
+            https_worker: std::sync::OnceLock::new(),
             dispatch_gate: Mutex::new(()),
             next_fault: Mutex::new(GitRemoteFault::None),
             total_remote_dispatches: AtomicUsize::new(0),
@@ -426,8 +907,101 @@ impl GitSmartHttpGuard {
     }
 
     pub fn register_remote(&self, cfg: GitRemoteConfig) {
+        self.insert_remote(
+            cfg.canonical_repo,
+            cfg.object_format,
+            GitUpstreamTarget::LocalBare(cfg.bare_repo_path),
+            cfg.host_auth_secret,
+        );
+    }
+
+    pub fn set_secret_resolver(&self, resolver: Arc<dyn HostSecretResolver>) {
+        *self
+            .secret_resolver
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+    }
+
+    pub fn with_secret_resolver(self, resolver: Arc<dyn HostSecretResolver>) -> Self {
+        self.set_secret_resolver(resolver);
+        self
+    }
+
+    /// Register either target without changing the legacy local struct literal.
+    pub fn register_upstream(
+        &self,
+        canonical_repo: String,
+        object_format: GitObjectFormat,
+        target: GitUpstreamTarget,
+    ) -> Result<(), HubError> {
+        self.insert_remote(
+            canonical_repo,
+            object_format,
+            Self::validated_target(target)?,
+            None,
+        );
+        Ok(())
+    }
+
+    /// Explicit target for callers that supply the legacy host-only fallback credential.
+    pub fn register_remote_with_target(
+        &self,
+        cfg: GitRemoteConfig,
+        target: GitUpstreamTarget,
+    ) -> Result<(), HubError> {
+        self.insert_remote(
+            cfg.canonical_repo,
+            cfg.object_format,
+            Self::validated_target(target)?,
+            cfg.host_auth_secret,
+        );
+        Ok(())
+    }
+
+    fn validated_target(mut target: GitUpstreamTarget) -> Result<GitUpstreamTarget, HubError> {
+        if let GitUpstreamTarget::RemoteHttps {
+            url,
+            allow_private_network,
+            username,
+            vault_credential_id,
+            ..
+        } = &mut target
+        {
+            if username
+                .as_deref()
+                .is_some_and(|u| u.contains(':') || u.chars().any(char::is_control))
+                || vault_credential_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim().is_empty())
+            {
+                return Err(HubError::Git("invalid Git credential configuration".into()));
+            }
+            *url = validate_https_url(url, *allow_private_network)?
+                .0
+                .to_string()
+                .trim_end_matches('/')
+                .to_owned();
+        }
+        Ok(target)
+    }
+
+    fn insert_remote(
+        &self,
+        repo: String,
+        object_format: GitObjectFormat,
+        target: GitUpstreamTarget,
+        secret: Option<String>,
+    ) {
         let mut map = self.remotes.write().unwrap_or_else(|e| e.into_inner());
-        map.insert(cfg.canonical_repo.clone(), cfg);
+        map.insert(
+            repo,
+            Arc::new(RegisteredRemote {
+                object_format,
+                target,
+                host_auth_secret: secret.map(Zeroizing::new),
+                client: PinnedHttpsPool::default(),
+            }),
+        );
     }
 
     /// Queries only durable operations whose last remote acknowledgement was ambiguous.
@@ -436,11 +1010,19 @@ impl GitSmartHttpGuard {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut query = conn.prepare("SELECT namespace, operation_id FROM git_operations WHERE status='UNKNOWN' ORDER BY updated_at_ms LIMIT 32")
                 .map_err(|e| HubError::Storage(e.to_string()))?;
-            query.query_map([], |r| Ok((Namespace::new(r.get::<_, String>(0)?), OperationId::new(r.get::<_, String>(1)?))))
+            query
+                .query_map([], |r| {
+                    Ok((
+                        Namespace::new(r.get::<_, String>(0)?),
+                        OperationId::new(r.get::<_, String>(1)?),
+                    ))
+                })
                 .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
                 .map_err(|e| HubError::Storage(e.to_string()))?
         };
-        for (namespace, id) in pending { self.reconcile_operation(&namespace, &id, now_ms())?; }
+        for (namespace, id) in pending {
+            self.reconcile_operation(&namespace, &id, now_ms())?;
+        }
         Ok(())
     }
 
@@ -452,9 +1034,79 @@ impl GitSmartHttpGuard {
         self.total_remote_dispatches.load(Ordering::SeqCst)
     }
 
-    /// Serves standard Git Smart-HTTP `GET /info/refs?service=git-receive-pack` using the trusted
-    /// host remote without ever leaking host-side credentials to the guest.
+    fn upstream<'a>(
+        &'a self,
+        namespace: &Namespace,
+        remote: &'a RegisteredRemote,
+    ) -> Result<Upstream<'a>, HubError> {
+        match &remote.target {
+            GitUpstreamTarget::LocalBare(path) => Ok(Upstream::Local(
+                path,
+                remote.host_auth_secret.as_ref().map(|s| s.as_str()),
+            )),
+            GitUpstreamTarget::RemoteHttps {
+                url,
+                vault_credential_id,
+                username,
+                auth_scheme,
+                ca_cert_path,
+                allow_private_network,
+            } => {
+                // Revalidate at dispatch and use this address for every leg of this operation.
+                let (parsed, pinned) = validate_https_url(url, *allow_private_network)?;
+                let host = parsed
+                    .host_str()
+                    .ok_or_else(|| HubError::Git("missing Git host".into()))?
+                    .to_owned();
+                let client = remote
+                    .client
+                    .https_client(&host, pinned, ca_cert_path.as_deref())?;
+                let worker = self
+                    .https_worker
+                    .get_or_init(HttpsWorker::start)
+                    .as_ref()
+                    .map_err(|_| HubError::Git("cannot start Git HTTPS worker".into()))?;
+                let secret = if let Some(id) = vault_credential_id {
+                    let unavailable = || HubError::Git("Git credential unavailable".into());
+                    let resolver = self
+                        .secret_resolver
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .ok_or_else(unavailable)?;
+                    let secret = resolver
+                        .resolve_git_secret(namespace, id)
+                        .map_err(|_| unavailable())?
+                        .ok_or_else(unavailable)?;
+                    Some(Zeroizing::new(secret))
+                } else {
+                    remote.host_auth_secret.clone()
+                };
+                let auth = secret
+                    .map(|s| GitAuth::new(s, username.as_deref(), *auth_scheme))
+                    .transpose()?;
+                Ok(Upstream::Https(HttpsSession {
+                    url,
+                    pinned,
+                    host,
+                    ca_cert_path: ca_cert_path.as_deref(),
+                    client,
+                    worker,
+                    auth,
+                }))
+            }
+        }
+    }
+
     pub fn advertise_receive_pack_refs(&self, repo: &str) -> Result<Vec<u8>, HubError> {
+        self.advertise_receive_pack_refs_for_namespace(&Namespace::default(), repo)
+    }
+
+    pub fn advertise_receive_pack_refs_for_namespace(
+        &self,
+        namespace: &Namespace,
+        repo: &str,
+    ) -> Result<Vec<u8>, HubError> {
         let remote = self
             .remotes
             .read()
@@ -462,28 +1114,28 @@ impl GitSmartHttpGuard {
             .get(repo)
             .cloned()
             .ok_or_else(|| HubError::NotFound(format!("unknown git repository '{repo}'")))?;
-
-        let out = Command::new("git")
-            .arg("receive-pack")
-            .arg("--stateless-rpc")
-            .arg("--advertise-refs")
-            .arg(&remote.bare_repo_path)
-            .output()?;
-        if !out.status.success() {
-            return Err(HubError::Git(format!(
-                "git receive-pack --advertise-refs failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            )));
+        match self.upstream(namespace, &remote)? {
+            Upstream::Local(path, secret) => {
+                let out = Command::new("git")
+                    .args(["receive-pack", "--stateless-rpc", "--advertise-refs"])
+                    .arg(path)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(HubError::Git(
+                        "git receive-pack --advertise-refs failed".into(),
+                    ));
+                }
+                let mut resp = b"001f# service=git-receive-pack\n0000".to_vec();
+                resp.extend_from_slice(&out.stdout);
+                scrub_local_reply(&mut resp, secret);
+                Ok(resp)
+            }
+            Upstream::Https(session) => {
+                let resp = session.receive_pack(None)?;
+                parse_info_refs_advertisement(&resp, remote.object_format)?;
+                Ok(resp)
+            }
         }
-
-        // Prepend Smart-HTTP service announcement pkt-line + flush
-        let header = b"# service=git-receive-pack\n";
-        let mut resp = Vec::with_capacity(header.len() + 8 + out.stdout.len());
-        resp.extend_from_slice(format!("{:04x}", header.len() + 4).as_bytes());
-        resp.extend_from_slice(header);
-        resp.extend_from_slice(b"0000");
-        resp.extend_from_slice(&out.stdout);
-        Ok(resp)
     }
 
     /// Authorizes, durably journals, and dispatches a `git-receive-pack` Smart-HTTP request bound
@@ -499,6 +1151,7 @@ impl GitSmartHttpGuard {
         request_body: &[u8],
         now_ms: i64,
     ) -> Result<GitReceiveResponse, HubError> {
+        let started = Instant::now();
         // 1. Resolve canonical repository from trusted host configuration
         let remote = self
             .remotes
@@ -509,7 +1162,8 @@ impl GitSmartHttpGuard {
             .ok_or_else(|| HubError::Forbidden(format!("repository '{repo}' not configured")))?;
 
         // 2. Parse ALL pkt-line commands using the repository's negotiated object format
-        let (commands, pack_bytes) = parse_receive_pack_request(request_body, remote.object_format)?;
+        let (commands, pack_bytes) =
+            parse_receive_pack_request(request_body, remote.object_format)?;
 
         // 3. Enter atomic admission & durable journal gate FIRST so idempotent replays and
         //    paused Unknown refs are checked before any object-graph or upstream work.
@@ -573,8 +1227,36 @@ impl GitSmartHttpGuard {
             }
         }
 
-        // 4. Classify EVERY command using the trusted host object graph (`git merge-base --is-ancestor`)
-        let classified = classify_commands_with_host_graph(&remote, &commands, &pack_bytes)?;
+        // Refuse an out-of-scope command before resolving credentials or contacting the server.
+        let zero = remote.object_format.zero_oid();
+        for cmd in &commands {
+            if self
+                .grants
+                .find_matching_git_grant(
+                    bound_capsule_id,
+                    namespace,
+                    epoch,
+                    repo,
+                    &cmd.full_ref,
+                    false,
+                    cmd.new_oid == zero,
+                    now_ms.saturating_add(started.elapsed().as_millis() as i64),
+                )
+                .is_none()
+            {
+                return Err(HubError::Forbidden("push outside active Git grant".into()));
+            }
+        }
+        let upstream = self.upstream(namespace, &remote)?;
+        let classified = classify_commands_with_host_graph(
+            &upstream,
+            remote.object_format,
+            &self.db_path,
+            repo,
+            &commands,
+            &pack_bytes,
+        )?;
+        let now_ms = now_ms.saturating_add(started.elapsed().as_millis() as i64);
 
         // 4c. Whole-push atomic scope authorization: EVEN ONE unauthorized ref/action denies the
         //     ENTIRE push before forwarding any part of the write!
@@ -599,7 +1281,7 @@ impl GitSmartHttpGuard {
             }
         }
 
-        // 4d. Durably persist PENDING operation + expected old/new OIDs BEFORE upstream dispatch
+        // Record the sole dispatch attempt and all expected OIDs in one WAL FULL commit.
         self.persist_pending_operation(
             namespace,
             operation_id,
@@ -616,59 +1298,29 @@ impl GitSmartHttpGuard {
             std::mem::take(&mut *f)
         };
 
-        // 5. Dispatch to trusted host upstream remote (incrementing durable dispatch count)
+        // 5. Dispatch to the trusted host upstream.
         self.total_remote_dispatches.fetch_add(1, Ordering::SeqCst);
-        self.increment_dispatch_count(namespace, operation_id)?;
 
-        match fault {
+        // From this point a missing acknowledgement cannot be retried safely.
+        let result = match fault {
             GitRemoteFault::DropReplyBeforeApply => {
-                // Simulate network dropping before upstream applied or while push is in-flight!
-                self.mark_operation_unknown(
-                    namespace,
-                    operation_id,
-                    "remote reply lost before confirmation (simulated DropReplyBeforeApply)",
-                    now_ms,
-                )?;
-                return Err(HubError::RemoteOutcomeUnknown {
-                    operation_id: operation_id.0.clone(),
-                    detail: "remote reply lost; affected refs recorded as Unknown and retries paused".into(),
-                });
+                Err(HubError::Git("remote reply lost before apply".into()))
             }
-            GitRemoteFault::DropReplyAfterApply => {
-                // Upstream ACTUALLY applies the push, then the reply drops before status parsing!
-                let _ = run_git_receive_pack(&remote.bare_repo_path, request_body)?;
-                self.mark_operation_unknown(
-                    namespace,
-                    operation_id,
-                    "remote reply dropped after upstream dispatch (simulated DropReplyAfterApply)",
-                    now_ms,
-                )?;
-                return Err(HubError::RemoteOutcomeUnknown {
-                    operation_id: operation_id.0.clone(),
-                    detail: "remote reply dropped after dispatch; affected refs recorded as Unknown and retries paused".into(),
-                });
-            }
-            GitRemoteFault::None => {}
-        }
-
-        let raw_reply = match run_git_receive_pack(&remote.bare_repo_path, request_body) {
-            Ok(bytes) => bytes,
+            GitRemoteFault::DropReplyAfterApply => upstream
+                .push(request_body)
+                .and_then(|_| Err(HubError::Git("remote reply lost after dispatch".into()))),
+            GitRemoteFault::None => upstream.push(request_body),
+        };
+        let raw_reply = match result {
+            Ok(reply) => reply,
             Err(e) => {
-                self.mark_operation_unknown(
-                    namespace,
-                    operation_id,
-                    &format!("upstream receive-pack transport error: {e}"),
-                    now_ms,
-                )?;
+                self.mark_operation_unknown(namespace, operation_id, &e.to_string(), now_ms)?;
                 return Err(HubError::RemoteOutcomeUnknown {
                     operation_id: operation_id.0.clone(),
                     detail: e.to_string(),
                 });
             }
         };
-
-        // Scrub host-only secret defensively from reply bytes
-        let raw_reply = scrub_host_secret(raw_reply, remote.host_auth_secret.as_deref());
 
         // 6. Parse per-ref report-status from remote reply
         let (unpack_ok, per_ref_status) = match parse_report_status(&raw_reply) {
@@ -690,6 +1342,7 @@ impl GitSmartHttpGuard {
         let op_record = self.finalize_from_report_status(
             namespace,
             operation_id,
+            &commands,
             unpack_ok,
             &per_ref_status,
             now_ms,
@@ -701,8 +1354,7 @@ impl GitSmartHttpGuard {
         })
     }
 
-    /// Reconciles an `Unknown` Git operation by querying the trusted host remote via real
-    /// `git ls-remote` (ADR-0008).
+    /// Reconciles an `Unknown` Git operation against the trusted upstream's current refs.
     ///
     /// - A matching `new_oid` (or ref absence for a `Delete`) confirms the visible state and
     ///   transitions that ref to `ReconciledConfirmed`.
@@ -731,9 +1383,14 @@ impl GitSmartHttpGuard {
             .cloned()
             .ok_or_else(|| HubError::NotFound(format!("unknown git repository '{}'", op.repo)))?;
 
-        let observed_refs = run_git_ls_remote(&remote.bare_repo_path)?;
+        let observed_refs = self
+            .upstream(namespace, &remote)?
+            .refs(remote.object_format)?;
 
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction()
+            .map_err(|e| HubError::Storage(e.to_string()))?;
         let mut all_confirmed = true;
         for r in &op.refs {
             let obs = observed_refs.get(&r.full_ref).cloned();
@@ -741,9 +1398,7 @@ impl GitSmartHttpGuard {
                 GitRefAction::Delete => obs.is_none(),
                 GitRefAction::Create
                 | GitRefAction::FastForwardUpdate
-                | GitRefAction::NonFastForwardUpdate => {
-                    obs.as_deref() == Some(r.new_oid.as_str())
-                }
+                | GitRefAction::NonFastForwardUpdate => obs.as_deref() == Some(r.new_oid.as_str()),
             };
             let next_status = if confirmed {
                 GitOperationStatus::ReconciledConfirmed
@@ -751,7 +1406,7 @@ impl GitSmartHttpGuard {
                 all_confirmed = false;
                 GitOperationStatus::Unknown
             };
-            conn.execute(
+            tx.execute(
                 "UPDATE git_operation_refs
                  SET ref_status = ?1, observed_oid = ?2, updated_at_ms = ?3
                  WHERE namespace = ?4 AND operation_id = ?5 AND full_ref = ?6",
@@ -773,11 +1428,11 @@ impl GitSmartHttpGuard {
             GitOperationStatus::Unknown
         };
         let detail = if all_confirmed {
-            "reconciled via host git ls-remote: visible remote ref matches proposed state"
+            "visible remote refs match proposed state"
         } else {
-            "reconciled via host git ls-remote: remote state remains inconclusive or divergent; retry and takeover remain paused"
+            "remote state remains inconclusive or divergent; retry and takeover remain paused"
         };
-        conn.execute(
+        tx.execute(
             "UPDATE git_operations
              SET status = ?1, detail = ?2, updated_at_ms = ?3
              WHERE namespace = ?4 AND operation_id = ?5",
@@ -790,6 +1445,7 @@ impl GitSmartHttpGuard {
             ],
         )
         .map_err(|e| HubError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| HubError::Storage(e.to_string()))?;
         drop(conn);
 
         self.get_operation(namespace, operation_id)?
@@ -904,7 +1560,7 @@ impl GitSmartHttpGuard {
             "INSERT INTO git_operations (
                 namespace, operation_id, capsule_id, epoch, repo, status, dispatch_count,
                 detail, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', 0, 'authorized and dispatching', ?6, ?6)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', 1, 'authorized and dispatching', ?6, ?6)",
             params![
                 namespace.0,
                 operation_id.0,
@@ -936,22 +1592,6 @@ impl GitSmartHttpGuard {
             .map_err(|e| HubError::Storage(e.to_string()))?;
         }
         tx.commit().map_err(|e| HubError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    fn increment_dispatch_count(
-        &self,
-        namespace: &Namespace,
-        operation_id: &OperationId,
-    ) -> Result<(), HubError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "UPDATE git_operations
-             SET dispatch_count = dispatch_count + 1
-             WHERE namespace = ?1 AND operation_id = ?2",
-            params![namespace.0, operation_id.0],
-        )
-        .map_err(|e| HubError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -988,14 +1628,11 @@ impl GitSmartHttpGuard {
         &self,
         namespace: &Namespace,
         operation_id: &OperationId,
+        commands: &[ParsedReceiveCommand],
         unpack_ok: bool,
         per_ref_status: &HashMap<String, Result<(), String>>,
         now_ms: i64,
     ) -> Result<GitOperationRecord, HubError> {
-        let existing = self
-            .get_operation(namespace, operation_id)?
-            .ok_or_else(|| HubError::NotFound(operation_id.0.clone()))?;
-
         let mut all_ok = unpack_ok;
         let mut any_unknown = false;
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -1003,7 +1640,7 @@ impl GitSmartHttpGuard {
             .transaction()
             .map_err(|e| HubError::Storage(e.to_string()))?;
 
-        for r in &existing.refs {
+        for r in commands {
             let next = if !unpack_ok {
                 all_ok = false;
                 GitOperationStatus::Rejected
@@ -1069,133 +1706,292 @@ impl GitSmartHttpGuard {
     }
 }
 
-/// Classifies EVERY receive-pack command against the trusted host object graph (`git merge-base
-/// --is-ancestor`), unpacking incoming pack objects into an isolated host scratch repo sharing
-/// read-only alternates with the trusted upstream bare repository (ADR-0010).
+fn init_bare(path: &Path, format: GitObjectFormat) -> Result<(), HubError> {
+    let object_format = match format {
+        GitObjectFormat::Sha1 => "--object-format=sha1",
+        GitObjectFormat::Sha256 => "--object-format=sha256",
+    };
+    if !Command::new("git")
+        .args(["init", "--bare", "--quiet", object_format])
+        .arg(path)
+        .output()?
+        .status
+        .success()
+    {
+        return Err(HubError::Git(
+            "failed to initialize bare Git object store".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn has_commit(path: &Path, oid: &str) -> Result<bool, HubError> {
+    Ok(Command::new("git")
+        .arg("--git-dir")
+        .arg(path)
+        .args(["cat-file", "-e", &format!("{oid}^{{commit}}")])
+        .output()?
+        .status
+        .success())
+}
+
+impl HttpsSession<'_> {
+    fn fetch_ref(&self, mirror: &Path, full_ref: &str) -> Result<(), HubError> {
+        // A clean environment prevents proxy, credential helper, trace and URL
+        // rewrite settings from changing the pinned destination or recording auth.
+        let mut git = Command::new("git");
+        git.env_clear();
+        for name in ["PATH", "SystemRoot", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                git.env(name, value);
+            }
+        }
+        git.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_ALLOW_PROTOCOL", "https")
+            .arg("--git-dir")
+            .arg(mirror)
+            .args([
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "http.proxy=",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "http.sslVerify=true",
+                "-c",
+                "http.lowSpeedLimit=1",
+                "-c",
+                "http.lowSpeedTime=30",
+            ]);
+        if self
+            .host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_err()
+        {
+            // Older Git versions silently ignore unknown -c settings. Refuse to
+            // hand a DNS name to Git unless it understands CURLOPT_RESOLVE.
+            let options = Command::new("git").args(["help", "--config"]).output()?;
+            if !options.status.success()
+                || !options
+                    .stdout
+                    .split(|&b| b == b'\n')
+                    .any(|s| s.trim_ascii().eq_ignore_ascii_case(b"http.curloptResolve"))
+            {
+                return Err(HubError::Git(
+                    "Git lacks HTTPS address pinning support".into(),
+                ));
+            }
+            let ip = match self.pinned.ip() {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            };
+            git.arg("-c").arg(format!(
+                "http.curloptResolve={}:{}:{ip}",
+                self.host,
+                self.pinned.port()
+            ));
+        }
+        // libcurl expects a PEM CA file even when the host supplied DER.
+        let mut pem = None;
+        if let Some(path) = self.ca_cert_path {
+            let bytes = std::fs::read(path)?;
+            if is_pem(&bytes) {
+                git.env("GIT_SSL_CAINFO", path);
+            } else {
+                let mut file = tempfile::NamedTempFile::new()?;
+                writeln!(file, "-----BEGIN CERTIFICATE-----")?;
+                for line in STANDARD.encode(bytes).as_bytes().chunks(64) {
+                    file.write_all(line)?;
+                    file.write_all(b"\n")?;
+                }
+                writeln!(file, "-----END CERTIFICATE-----")?;
+                git.env("GIT_SSL_CAINFO", file.path());
+                pem = Some(file);
+            }
+        }
+        if let Some(auth) = &self.auth {
+            let value = Zeroizing::new(format!("Authorization: {}", auth.header.as_str()));
+            git.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env("GIT_CONFIG_VALUE_0", value.as_str());
+        }
+        let ref_hash = hex::encode(Sha256::digest(full_ref.as_bytes()));
+        let mut child = git
+            .args([
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                self.url,
+                &format!("+{full_ref}:refs/karyon-mirror/{ref_hash}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        drop(git);
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if start.elapsed() >= REQUEST_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HubError::Git("Git HTTPS mirror fetch timed out".into()));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(pem);
+        if !status.success() {
+            return Err(HubError::Git("Git HTTPS mirror fetch failed".into()));
+        }
+        Ok(())
+    }
+
+    fn prepare_mirror(
+        &self,
+        db_path: &Path,
+        repo: &str,
+        format: GitObjectFormat,
+        refs: &HashMap<String, String>,
+        commands: &[ParsedReceiveCommand],
+    ) -> Result<PathBuf, HubError> {
+        let mirror = db_path
+            .with_file_name("git-mirrors")
+            .join(hex::encode(Sha256::digest(repo.as_bytes())));
+        if !mirror.join("HEAD").try_exists()? {
+            init_bare(&mirror, format)?;
+        }
+        let zero = format.zero_oid();
+        for cmd in commands {
+            let base = refs.get(&cmd.full_ref).unwrap_or(&cmd.old_oid);
+            if cmd.new_oid == zero || *base == zero || has_commit(&mirror, base)? {
+                continue;
+            }
+            self.fetch_ref(&mirror, &cmd.full_ref)?;
+            // Only trusted upstream objects can establish the base. Check before unpacking guest data.
+            if !has_commit(&mirror, base)? {
+                return Err(HubError::Git(
+                    "advertised Git base missing from host mirror".into(),
+                ));
+            }
+        }
+        Ok(mirror)
+    }
+}
+
+/// Use identical, disposable object stores for local and HTTPS ancestry checks.
+/// The guest's submitted objects never enter the persistent trusted mirror.
 fn classify_commands_with_host_graph(
-    remote: &GitRemoteConfig,
+    upstream: &Upstream<'_>,
+    format: GitObjectFormat,
+    db_path: &Path,
+    repo: &str,
     commands: &[ParsedReceiveCommand],
     pack_bytes: &[u8],
 ) -> Result<Vec<(ParsedReceiveCommand, GitRefAction)>, HubError> {
-    let zero = remote.object_format.zero_oid();
-    let remote_refs = run_git_ls_remote(&remote.bare_repo_path)?;
-    let needs_object_graph = commands.iter().any(|c| {
-        c.new_oid != zero && (c.old_oid != zero || remote_refs.contains_key(&c.full_ref))
-    });
+    let zero = format.zero_oid();
+    let remote_refs = upstream.refs(format)?;
+    let needs_object_graph = commands
+        .iter()
+        .any(|c| c.new_oid != zero && (c.old_oid != zero || remote_refs.contains_key(&c.full_ref)));
 
-    // Prepare an isolated scratch repo with alternates pointing to the trusted upstream's objects
     let scratch = if needs_object_graph {
-        let dir = std::env::temp_dir().join(format!(
-            "karyon-git-ancestry-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir)?;
-        let init_status = Command::new("git")
-            .arg("init")
-            .arg("--bare")
-            .arg("--quiet")
-            .arg(&dir)
-            .status()?;
-        if !init_status.success() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(HubError::Git("failed to initialize scratch bare repo".into()));
-        }
-        // Point alternates to trusted upstream objects directory (read-only)
-        let alt_file = dir.join("objects/info/alternates");
-        if let Some(parent) = alt_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let upstream_objs = std::fs::canonicalize(remote.bare_repo_path.join("objects"))?;
-        std::fs::write(&alt_file, format!("{}\n", upstream_objs.display()))?;
+        let trusted_repo = match upstream {
+            Upstream::Local(path, _) => path.to_path_buf(),
+            Upstream::Https(session) => {
+                session.prepare_mirror(db_path, repo, format, &remote_refs, commands)?
+            }
+        };
+        let scratch = tempfile::Builder::new()
+            .prefix("karyon-git-ancestry-")
+            .tempdir()?;
+        let dir = scratch.path();
+        init_bare(dir, format)?;
+        let upstream_objs = std::fs::canonicalize(trusted_repo.join("objects"))?;
+        let objects = upstream_objs.to_string_lossy();
+        #[cfg(windows)]
+        let objects = objects.trim_start_matches(r"\\?\").replace('\\', "/");
+        std::fs::write(dir.join("objects/info/alternates"), format!("{objects}\n"))?;
 
         // Unpack the submitted packfile into scratch if non-empty
         if !pack_bytes.is_empty() {
             let mut child = Command::new("git")
                 .arg("--git-dir")
-                .arg(&dir)
+                .arg(dir)
                 .arg("unpack-objects")
                 .arg("-q")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::null())
                 .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(pack_bytes)?;
-            }
-            let unpack_out = child.wait_with_output()?;
-            if !unpack_out.status.success() {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(HubError::Git(format!(
-                    "failed to unpack submitted packfile for ancestry verification: {}",
-                    String::from_utf8_lossy(&unpack_out.stderr)
-                )));
+            let written = child
+                .stdin
+                .take()
+                .ok_or_else(|| HubError::Git("missing Git stdin".into()))?
+                .write_all(pack_bytes);
+            if !child.wait()?.success() || written.is_err() {
+                return Err(HubError::Git(
+                    "failed to unpack submitted packfile for ancestry verification".into(),
+                ));
             }
         }
-        Some(dir)
+        Some(scratch)
     } else {
         None
     };
 
-    let result = (|| {
-        let mut classified = Vec::with_capacity(commands.len());
-        for cmd in commands {
-            let remote_tip = remote_refs.get(&cmd.full_ref);
-            let action = if cmd.new_oid == zero {
-                GitRefAction::Delete
-            } else if cmd.old_oid == zero && remote_tip.is_none() {
-                GitRefAction::Create
-            } else {
-                let Some(scratch_dir) = &scratch else {
-                    return Err(HubError::Git("missing scratch repo for ancestry check".into()));
-                };
-                // Anchor ancestry check against the trusted upstream remote's actual tip when
-                // present (never allowing a forged caller old_oid to bypass non-FF classification!).
-                let expected_base = remote_tip.map(String::as_str).unwrap_or(&cmd.old_oid);
-                for oid in [expected_base, cmd.new_oid.as_str()] {
-                    if oid == zero {
-                        continue;
-                    }
-                    let exists = Command::new("git")
-                        .arg("--git-dir")
-                        .arg(scratch_dir)
-                        .arg("cat-file")
-                        .arg("-e")
-                        .arg(format!("{oid}^{{commit}}"))
-                        .status()?;
-                    if !exists.success() {
-                        return Err(HubError::Git(format!(
-                            "cannot classify update for '{}': commit '{oid}' missing from host object graph",
-                            cmd.full_ref
-                        )));
-                    }
+    let mut classified = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        let remote_tip = remote_refs.get(&cmd.full_ref);
+        let action = if cmd.new_oid == zero {
+            GitRefAction::Delete
+        } else if cmd.old_oid == zero && remote_tip.is_none() {
+            GitRefAction::Create
+        } else {
+            let dir = scratch
+                .as_ref()
+                .ok_or_else(|| HubError::Git("missing scratch repo".into()))?
+                .path();
+            let expected_base = remote_tip.unwrap_or(&cmd.old_oid);
+            for oid in [expected_base, &cmd.new_oid] {
+                if !has_commit(dir, oid)? {
+                    return Err(HubError::Git("missing commit in host object graph".into()));
                 }
-                let is_anc = Command::new("git")
-                    .arg("--git-dir")
-                    .arg(scratch_dir)
-                    .arg("merge-base")
-                    .arg("--is-ancestor")
-                    .arg(expected_base)
-                    .arg(&cmd.new_oid)
-                    .status()?;
-                match is_anc.code() {
-                    Some(0) => GitRefAction::FastForwardUpdate,
-                    Some(1) => GitRefAction::NonFastForwardUpdate,
-                    other => {
-                        return Err(HubError::Git(format!(
-                            "git merge-base --is-ancestor failed with status {other:?}"
-                        )));
-                    }
+            }
+            let status = Command::new("git")
+                .arg("--git-dir")
+                .arg(dir)
+                .args(["merge-base", "--is-ancestor", expected_base, &cmd.new_oid])
+                .output()?
+                .status;
+            match status.code() {
+                Some(0)
+                    if matches!(upstream, Upstream::Https(_)) && expected_base != &cmd.old_oid =>
+                {
+                    // Otherwise a concurrent tip change could make the server accept
+                    // a different base from the one whose ancestry we checked.
+                    return Err(HubError::Forbidden(
+                        "Git base differs from advertised tip".into(),
+                    ));
                 }
-            };
-            classified.push((cmd.clone(), action));
-        }
-        Ok(classified)
-    })();
-
-    if let Some(dir) = scratch {
-        let _ = std::fs::remove_dir_all(&dir);
+                Some(0) => GitRefAction::FastForwardUpdate,
+                Some(1) => GitRefAction::NonFastForwardUpdate,
+                _ => return Err(HubError::Git("git merge-base --is-ancestor failed".into())),
+            }
+        };
+        classified.push((cmd.clone(), action));
     }
-    result
+    Ok(classified)
 }
 
 fn run_git_receive_pack(bare_repo: &Path, request_body: &[u8]) -> Result<Vec<u8>, HubError> {
@@ -1212,10 +2008,7 @@ fn run_git_receive_pack(bare_repo: &Path, request_body: &[u8]) -> Result<Vec<u8>
     }
     let out = child.wait_with_output()?;
     if !out.status.success() && out.stdout.is_empty() {
-        return Err(HubError::Git(format!(
-            "git receive-pack failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )));
+        return Err(HubError::Git("git receive-pack failed".into()));
     }
     Ok(out.stdout)
 }
@@ -1226,10 +2019,7 @@ pub fn run_git_ls_remote(bare_repo: &Path) -> Result<HashMap<String, String>, Hu
         .arg(bare_repo)
         .output()?;
     if !out.status.success() {
-        return Err(HubError::Git(format!(
-            "git ls-remote failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )));
+        return Err(HubError::Git("git ls-remote failed".into()));
     }
     let mut map = HashMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -1238,17 +2028,6 @@ pub fn run_git_ls_remote(bare_repo: &Path) -> Result<HashMap<String, String>, Hu
         }
     }
     Ok(map)
-}
-
-fn scrub_host_secret(bytes: Vec<u8>, secret: Option<&str>) -> Vec<u8> {
-    let Some(sec) = secret else {
-        return bytes;
-    };
-    if sec.is_empty() || !bytes.windows(sec.len()).any(|w| w == sec.as_bytes()) {
-        return bytes;
-    }
-    let s = String::from_utf8_lossy(&bytes).replace(sec, "[REDACTED]");
-    s.into_bytes()
 }
 
 pub fn now_ms() -> i64 {

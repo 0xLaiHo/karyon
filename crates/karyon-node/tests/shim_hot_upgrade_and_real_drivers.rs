@@ -1544,6 +1544,9 @@ printf 'resumed\n'
             let candidate = job_frame(JobNodeOperation::RunCandidateTurn {
                 index: 0,
                 prompt: "job".into(),
+                driver: None,
+                model: None,
+                args: None,
             });
             for _ in 0..2 {
                 match self.workload(candidate.clone()).await {

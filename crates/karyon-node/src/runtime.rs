@@ -9,13 +9,157 @@ use karyon_broker::{
     SqliteSliceJournal, Vault,
 };
 use karyon_hub::{
-    GitObjectFormat, GitRemoteConfig, GitSmartHttpGuard, GrantManager, LinuxToolsLayerMounter,
+    ApprovalBridgeSink, GitHttpAuthScheme, GitObjectFormat, GitSmartHttpGuard, GitUpstreamTarget,
+    GrantManager, HostSecretResolver, HubError, LinuxToolsLayerMounter, UpstreamMcpServerConfig,
 };
-use karyon_schema::{NodeTelemetry, SystemClock};
+use karyon_schema::{ApprovalRequest, ApprovalStatus, NodeTelemetry, SystemClock};
 #[cfg(target_os = "linux")]
 pub use karyon_substrate::ResidentNetwork;
-use std::{collections::HashSet, path::Path, sync::Mutex as StdMutex};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::Path,
+    sync::Mutex as StdMutex,
+};
 use tokio::sync::mpsc::UnboundedSender;
+
+struct VaultSecretResolver(Arc<Vault>);
+
+impl HostSecretResolver for VaultSecretResolver {
+    fn resolve_git_secret(
+        &self,
+        namespace: &Namespace,
+        credential_id: &str,
+    ) -> Result<Option<String>, HubError> {
+        let Some((mut material, _)) = self
+            .0
+            .get_secret(namespace, credential_id)
+            .map_err(|_| HubError::Git("Git credential lookup failed".into()))?
+        else {
+            return Ok(None);
+        };
+        if material
+            .expires_at_ms
+            .is_some_and(|expiry| expiry <= now_ms())
+        {
+            return Err(HubError::Git("Git credential expired".into()));
+        }
+        // All providers store the active key, password or access token in this field.
+        // Move it into the caller's zeroizing wrapper and let Vault scrub the refresh token.
+        Ok(Some(std::mem::take(&mut material.secret)))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum McpServers {
+    List(Vec<UpstreamMcpServerConfig>),
+    Named(BTreeMap<String, serde_json::Map<String, serde_json::Value>>),
+}
+
+impl McpServers {
+    fn register(self, hub: &CapsuleHubRegistry) -> Result<(), NodeError> {
+        match self {
+            Self::List(servers) => {
+                for server in servers {
+                    hub.register_upstream_mcp(server)?;
+                }
+            }
+            Self::Named(servers) => {
+                for (name, mut fields) in servers {
+                    fields.entry("name").or_insert_with(|| name.clone().into());
+                    let server: UpstreamMcpServerConfig =
+                        serde_json::from_value(fields.into()).map_err(std::io::Error::other)?;
+                    if server.name != name {
+                        return Err(
+                            std::io::Error::other("MCP server name differs from map key").into(),
+                        );
+                    }
+                    hub.register_upstream_mcp(server)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+enum GitRemoteEntry {
+    Legacy(PathBuf),
+    Local {
+        bare_repo_path: PathBuf,
+        object_format: Option<GitObjectFormat>,
+    },
+    Https {
+        url: String,
+        vault_credential_id: Option<String>,
+        username: Option<String>,
+        #[serde(default)]
+        auth_scheme: GitHttpAuthScheme,
+        object_format: Option<GitObjectFormat>,
+        ca_cert_path: Option<PathBuf>,
+        #[serde(default)]
+        allow_private_network: bool,
+    },
+}
+
+impl GitRemoteEntry {
+    fn register(self, name: String, guard: &GitSmartHttpGuard) -> Result<(), NodeError> {
+        let (repo, expected_format) = match self {
+            Self::Legacy(path) => (path, None),
+            Self::Local {
+                bare_repo_path,
+                object_format,
+            } => (bare_repo_path, object_format),
+            Self::Https {
+                url,
+                vault_credential_id,
+                username,
+                auth_scheme,
+                object_format,
+                ca_cert_path,
+                allow_private_network,
+            } => {
+                guard.register_upstream(
+                    name,
+                    object_format.unwrap_or(GitObjectFormat::Sha1),
+                    GitUpstreamTarget::RemoteHttps {
+                        url,
+                        vault_credential_id,
+                        username,
+                        auth_scheme,
+                        ca_cert_path,
+                        allow_private_network,
+                    },
+                )?;
+                return Ok(());
+            }
+        };
+        let path = repo.canonicalize()?;
+        let format = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&path)
+            .args(["rev-parse", "--show-object-format"])
+            .output()?;
+        let object_format = match format.stdout.trim_ascii() {
+            b"sha1" if format.status.success() => GitObjectFormat::Sha1,
+            b"sha256" if format.status.success() => GitObjectFormat::Sha256,
+            _ => {
+                return Err(
+                    std::io::Error::other(format!("invalid configured Git remote {name}")).into(),
+                );
+            }
+        };
+        if expected_format.is_some_and(|expected| expected != object_format) {
+            return Err(std::io::Error::other(format!(
+                "object format mismatch for Git remote {name}"
+            ))
+            .into());
+        }
+        guard.register_upstream(name, object_format, GitUpstreamTarget::LocalBare(path))?;
+        Ok(())
+    }
+}
 
 #[cfg(target_os = "linux")]
 struct NetworkBinding {
@@ -45,6 +189,104 @@ impl Drop for NetworkBinding {
     }
 }
 
+const MAX_PENDING_APPROVALS: usize = 256;
+
+#[derive(Default)]
+struct TunnelState {
+    sender: Option<UnboundedSender<NodeToControlFrame>>,
+    pending: VecDeque<ApprovalRequest>,
+}
+
+/// Sending a frame does not imply that Control committed it. Keep the original request
+/// IDs for reconnect and serialize sender replacement with parking and release.
+struct ApprovalBridge {
+    grants: Arc<GrantManager>,
+    tunnel: StdMutex<TunnelState>,
+}
+
+impl ApprovalBridge {
+    fn new(grants: Arc<GrantManager>) -> Self {
+        Self {
+            grants,
+            tunnel: StdMutex::default(),
+        }
+    }
+
+    fn forward(tx: &UnboundedSender<NodeToControlFrame>, approval: &ApprovalRequest) {
+        let _ = tx.send(NodeToControlFrame::ParkApproval {
+            approval: Box::new(approval.clone()),
+        });
+    }
+
+    fn connect(&self, sender: Option<UnboundedSender<NodeToControlFrame>>) {
+        let mut tunnel = self.tunnel.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = &sender {
+            for approval in &tunnel.pending {
+                Self::forward(tx, approval);
+            }
+        }
+        tunnel.sender = sender;
+    }
+
+    fn sender(&self) -> Option<UnboundedSender<NodeToControlFrame>> {
+        self.tunnel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sender
+            .clone()
+    }
+
+    fn grant_synced(&self, grant: &CapabilityGrant) {
+        if grant.is_active(now_ms()) {
+            self.tunnel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending
+                .retain(|req| {
+                    req.capsule_id != grant.capsule_id
+                        || req.namespace != grant.namespace
+                        || req.capability_id != grant.capability_id
+                        || req.scope != grant.scope
+                });
+        }
+    }
+}
+
+impl ApprovalBridgeSink for ApprovalBridge {
+    fn on_approval_parked(&self, approval: &ApprovalRequest) {
+        let mut tunnel = self.tunnel.lock().unwrap_or_else(|e| e.into_inner());
+        // A concurrent release can cancel the Hub request before this callback runs.
+        if approval.status != ApprovalStatus::Pending
+            || !self.grants.is_capsule_live(&approval.capsule_id)
+        {
+            return;
+        }
+        if !tunnel
+            .pending
+            .iter()
+            .any(|req| req.approval_id == approval.approval_id)
+        {
+            if tunnel.pending.len() == MAX_PENDING_APPROVALS
+                && let Some(oldest) = tunnel.pending.pop_front()
+            {
+                tracing::warn!(approval_id = %oldest.approval_id, "approval replay queue full, evicting oldest request");
+            }
+            tunnel.pending.push_back(approval.clone());
+        }
+        if let Some(tx) = &tunnel.sender {
+            Self::forward(tx, approval);
+        }
+    }
+
+    fn on_capsule_released(&self, capsule_id: &CapsuleId) {
+        self.tunnel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .retain(|req| &req.capsule_id != capsule_id);
+    }
+}
+
 pub(super) struct NodeRuntime {
     registered_tools_stages: StdMutex<HashMap<CapsuleId, (u64, PathBuf)>>,
     sockets_root: PathBuf,
@@ -62,7 +304,7 @@ pub(super) struct NodeRuntime {
     state: StdMutex<LeaseState>,
     lease_update: Mutex<()>,
     maintenance: Mutex<Option<karyon_schema::WarmPoolDirective>>,
-    connection: StdMutex<Option<UnboundedSender<NodeToControlFrame>>>,
+    connection: Arc<ApprovalBridge>,
 }
 
 #[derive(Default)]
@@ -77,8 +319,13 @@ impl NodeRuntime {
     pub fn connect(&self, connection: Option<UnboundedSender<NodeToControlFrame>>) {
         self.quota.set_online(connection.is_some());
         self.slices.connect(connection.clone());
-        *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = connection;
+        self.connection.connect(connection);
     }
+
+    pub(super) fn grant_synced(&self, grant: &CapabilityGrant) {
+        self.connection.grant_synced(grant);
+    }
+
     pub fn forget_capsule(&self, id: &CapsuleId) {
         self.registered_tools_stages
             .lock()
@@ -110,7 +357,8 @@ impl KaryonNode {
         Ok(sockets)
     }
 
-    /// The host supplies trusted bare repositories in git-remotes.json as { "logical-name": "/absolute/path" }.
+    /// Load host-managed targets from git-remotes.json and mcp-servers.json.
+    /// Vault references are resolved per namespace when the guard dispatches a request.
     pub fn production_hub(state_dir: &Path) -> Result<Arc<CapsuleHubRegistry>, NodeError> {
         let grants = Arc::new(GrantManager::new());
         let guard = Arc::new(GitSmartHttpGuard::open(
@@ -118,32 +366,11 @@ impl KaryonNode {
             grants.clone(),
         )?);
         let config = state_dir.join("git-remotes.json");
-        if config.exists() {
-            let repos: HashMap<String, PathBuf> =
+        if config.try_exists()? {
+            let repos: HashMap<String, GitRemoteEntry> =
                 serde_json::from_slice(&std::fs::read(config)?).map_err(std::io::Error::other)?;
             for (name, repo) in repos {
-                let path = repo.canonicalize()?;
-                let format = std::process::Command::new("git")
-                    .arg("--git-dir")
-                    .arg(&path)
-                    .args(["rev-parse", "--show-object-format"])
-                    .output()?;
-                let object_format = match format.stdout.trim_ascii() {
-                    b"sha1" if format.status.success() => GitObjectFormat::Sha1,
-                    b"sha256" if format.status.success() => GitObjectFormat::Sha256,
-                    _ => {
-                        return Err(std::io::Error::other(format!(
-                            "invalid configured Git remote {name}"
-                        ))
-                        .into());
-                    }
-                };
-                guard.register_remote(GitRemoteConfig {
-                    canonical_repo: name,
-                    bare_repo_path: path,
-                    object_format,
-                    host_auth_secret: None,
-                });
+                repo.register(name, &guard)?;
             }
         }
         let sockets = Self::private_sockets_root(state_dir)?;
@@ -151,12 +378,19 @@ impl KaryonNode {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| state_dir.join("capabilities"));
-        Ok(Arc::new(CapsuleHubRegistry::with_components(
+        let hub = CapsuleHubRegistry::with_components(
             sockets,
             grants,
             Arc::new(LinuxToolsLayerMounter::new(layers_root)),
             Some(guard),
-        )?))
+        )?;
+        let config = state_dir.join("mcp-servers.json");
+        if config.try_exists()? {
+            let servers: McpServers =
+                serde_json::from_slice(&std::fs::read(config)?).map_err(std::io::Error::other)?;
+            servers.register(&hub)?;
+        }
+        Ok(Arc::new(hub))
     }
 
     pub async fn start_runtime(
@@ -230,13 +464,19 @@ impl KaryonNode {
                 state: StdMutex::new(LeaseState::default()),
                 lease_update: Mutex::new(()),
                 maintenance: Mutex::new(None),
-                connection: StdMutex::new(None),
+                connection: Arc::new(ApprovalBridge::new(self.hub.grants().clone())),
             })
             .map_err(|_| std::io::Error::other("Node runtime already started"))?;
         let rt = self
             .runtime
             .get()
             .ok_or_else(|| std::io::Error::other("missing Node runtime"))?;
+        let resolver = Arc::new(VaultSecretResolver(rt.vault.clone()));
+        if let Some(guard) = self.hub.git_guard() {
+            guard.set_secret_resolver(resolver.clone());
+        }
+        self.hub.set_mcp_secret_resolver(resolver);
+        self.hub.set_approval_sink(rt.connection.clone());
         let (epoch, deadline) = self.journal.runtime_lease()?.unwrap_or((Epoch(0), 0));
         rt.fencer.restore_deadline(epoch, deadline);
         for record in self.journal.load_capsules()? {
@@ -569,6 +809,10 @@ impl KaryonNode {
                         }
                     }
                     for capability in &spec.security.capabilities.pre_mounted {
+                        // MCP tools are served over hub.sock and have no on-disk layer.
+                        if capability.starts_with("mcp:") {
+                            continue;
+                        }
                         self.hub
                             .mounter()
                             .mount_readonly_layer(&handle.capsule_id, capability)
@@ -896,12 +1140,7 @@ impl KaryonNode {
         let Some(rt) = self.runtime.get() else {
             return Ok(());
         };
-        let Some(tx) = rt
-            .connection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        else {
+        let Some(tx) = rt.connection.sender() else {
             return Ok(());
         };
         self.report_telemetry_to(&tx).await
@@ -979,5 +1218,194 @@ impl KaryonNode {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+    use karyon_schema::GrantScope;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn production_hub_registers_named_and_array_servers_and_rejects_invalid_entries() {
+        let state = tempfile::tempdir().expect("state");
+        let path = state.path().join("mcp-servers.json");
+        let server = json!({
+            "name":"prom", "url":"https://127.0.0.1/mcp", "allowPrivateNetwork":true,
+            "tools":[{"name":"query", "mode":"on_demand"}]
+        });
+        let mut unnamed = server.clone();
+        unnamed.as_object_mut().expect("server").remove("name");
+        for config in [
+            json!([server]),
+            json!({"prom": unnamed}),
+            json!({"prom": server}),
+        ] {
+            std::fs::write(&path, config.to_string()).expect("config");
+            let hub = KaryonNode::production_hub(state.path()).expect("valid config");
+            let duplicate = serde_json::from_value(server.clone()).expect("server");
+            assert!(hub.register_upstream_mcp(duplicate).is_err());
+        }
+        for config in [
+            json!({"other":server}),
+            json!([{"name":"prom","url":"http://example.com"}]),
+            json!({"prom":{"url":"https://example.com","hostAuthSecret":"inline"}}),
+        ] {
+            std::fs::write(&path, config.to_string()).expect("config");
+            assert!(KaryonNode::production_hub(state.path()).is_err());
+        }
+    }
+
+    fn park(grants: &GrantManager, id: &str) -> ApprovalRequest {
+        grants
+            .request_approval(
+                CapsuleId::new(id),
+                Namespace::new("team"),
+                "mcp:ops.ack",
+                GrantScope::Generic {
+                    resource: "ops.ack".into(),
+                    actions: vec!["tools/call".into()],
+                },
+                now_ms(),
+            )
+            .expect("park")
+    }
+
+    #[tokio::test]
+    async fn reconnect_replays_only_outstanding_approvals_with_original_ids() {
+        let state = tempfile::tempdir().expect("state");
+        let hub = CapsuleHubRegistry::new(state.path().join("hub")).expect("hub");
+        let bridge = Arc::new(ApprovalBridge::new(hub.grants().clone()));
+        hub.set_approval_sink(bridge.clone());
+        let parent = park(hub.grants(), "parent");
+        let child = park(hub.grants(), "child");
+        let frame = |request: &ApprovalRequest| NodeToControlFrame::ParkApproval {
+            approval: Box::new(request.clone()),
+        };
+        bridge.on_approval_parked(&parent);
+        bridge.on_approval_parked(&parent);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        bridge.connect(Some(tx));
+        assert_eq!(rx.try_recv().expect("offline replay"), frame(&parent));
+        bridge.on_approval_parked(&child);
+        assert_eq!(rx.try_recv().expect("live"), frame(&child));
+        bridge.connect(None);
+
+        let grant = hub
+            .grants()
+            .approve_request(&parent.approval_id, None, now_ms())
+            .expect("approve");
+        bridge.grant_synced(&grant);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        bridge.connect(Some(tx));
+        assert_eq!(rx.try_recv().expect("child replay"), frame(&child));
+        assert!(rx.is_empty());
+
+        hub.release_capsule_hub(&child.capsule_id).await;
+        bridge.on_approval_parked(&child);
+        assert!(rx.is_empty());
+        let (tx, rx) = mpsc::unbounded_channel();
+        bridge.connect(Some(tx));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn offline_approval_replay_is_bounded() {
+        let grants = Arc::new(GrantManager::new());
+        let bridge = ApprovalBridge::new(grants.clone());
+        for _ in 0..=MAX_PENDING_APPROVALS {
+            bridge.on_approval_parked(&park(&grants, "capsule"));
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        bridge.connect(Some(tx));
+        assert_eq!(rx.len(), MAX_PENDING_APPROVALS);
+    }
+}
+
+#[cfg(test)]
+mod git_remote_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn production_hub_loads_mixed_local_and_https_remotes() {
+        let state = tempfile::tempdir().expect("state");
+        let repo = state.path().join("test.git");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet", "--bare", "--object-format=sha1"])
+                .arg(&repo)
+                .status()
+                .expect("git init")
+                .success()
+        );
+        let config = json!({
+            "legacy": repo,
+            "local": { "bareRepoPath": repo },
+            "remote": {
+                "url": "https://127.0.0.1/team/repo.git",
+                "vaultCredentialId": "bot",
+                "authScheme": "bearer",
+                "objectFormat": "sha256",
+                "allowPrivateNetwork": true
+            }
+        });
+        std::fs::write(state.path().join("git-remotes.json"), config.to_string()).expect("config");
+        let hub = KaryonNode::production_hub(state.path()).expect("mixed remotes");
+        let guard = hub.git_guard().expect("guard");
+        for repo in ["legacy", "local"] {
+            guard.advertise_receive_pack_refs(repo).expect("local refs");
+        }
+    }
+
+    #[test]
+    fn git_remotes_reject_ambiguous_targets_and_inline_secrets() {
+        for invalid in [
+            json!({"url": "https://example.com", "bareRepoPath": "/repo"}),
+            json!({"url": "https://example.com", "hostAuthSecret": "inline"}),
+        ] {
+            assert!(serde_json::from_value::<GitRemoteEntry>(invalid).is_err());
+        }
+        assert!(matches!(
+            serde_json::from_value::<GitRemoteEntry>(json!({"url": "https://example.com"})),
+            Ok(GitRemoteEntry::Https {
+                auth_scheme: GitHttpAuthScheme::Basic,
+                allow_private_network: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn git_vault_resolution_observes_namespace_rotation_and_expiry() {
+        let dir = tempfile::tempdir().expect("state");
+        let vault =
+            Arc::new(Vault::open(&dir.path().join("vault.sqlite"), [9; 32]).expect("vault"));
+        let resolver = VaultSecretResolver(vault.clone());
+        let ns = Namespace::new("team");
+        for secret in ["access", "rotated"] {
+            vault
+                .put_secret(&ns, "bot", "oauth", secret, Some("refresh"), None)
+                .expect("write");
+            assert_eq!(
+                resolver
+                    .resolve_git_secret(&ns, "bot")
+                    .expect("resolve")
+                    .as_deref(),
+                Some(secret)
+            );
+        }
+        assert!(
+            resolver
+                .resolve_git_secret(&Namespace::new("other"), "bot")
+                .expect("lookup")
+                .is_none()
+        );
+        vault
+            .put_secret(&ns, "bot", "oauth", "expired", Some("refresh"), Some(0))
+            .expect("expire");
+        assert!(resolver.resolve_git_secret(&ns, "bot").is_err());
     }
 }

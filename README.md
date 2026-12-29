@@ -17,7 +17,8 @@ Karyon is a Linux-native execution platform for AI agents and multi-agent worklo
   - Embedded `OpenRaft 0.9.26` (see [vendor/openraft/KARYON.md](vendor/openraft/KARYON.md)) with group-commit WAL (`fdatasync`), deterministic SQLite state machine, background `wal_checkpoint` pacing, and Zstd snapshots.
   - All-replica gateway where both Leader and Followers serve HTTP, SSE, WebSocket PTY, port-forward, and outbound `karyon-node` dual-plane mTLS tunnels (separate `TCP_NODELAY` control socket plus `tokio-yamux` data socket). Raft leader elections cause zero Node tunnel disconnects on surviving servers.
   - Peer and leader forwarding failures return `HTTP 503` with `Retry-After: 1` rather than `HTTP 500`.
-  - Shared-device paced backup cutpoint export (`POST /v1/cluster/backup-cutpoint`), multi-replica P2P CAS for `.tar.gz` workspace snapshots, Best-of-N `AgentJob` verification with tamper-proof `protectedTestPaths`, and HMAC-SHA256 `AgentService` failover.
+  - Shared-device paced backup cutpoint export (`POST /v1/cluster/backup-cutpoint`), multi-replica P2P CAS for `.tar.gz` workspace snapshots, Best-of-N `AgentJob` matrix verification (`label`, `driver`, `model`, `args` overrides, tamper-proof `protectedTestPaths`, isolated `.karyon-verifier-score.json` scoring, and per-candidate micro-USD spend attribution), and HMAC-SHA256 `AgentService` failover.
+  - Durable Raft-replicated approval events (`GET /v1/approvals/events?follow=true` with `Last-Event-ID` resume across all replicas and leader elections) plus persisted `parentId` and `branchLabel` lineage on `CapsuleRecord`.
   - Multi-tenant HTTP admission control with per-tenant SHA-256-keyed token buckets (`HTTP 429`, bounded to 16,384 buckets) and a global inflight concurrency cap (`HTTP 503`), exempting `/v1/health`, `/livez`, `/readyz`, `/metrics`, and `/internal/v1/`.
 - **Linux data plane (`karyon-node`, `karyon-substrate`, `karyon-oci`, `karyon-drivers`).**
   - `DmThinBackend` talks directly to `/dev/mapper/control` via `ioctl` with a single-transaction SQLite WAL FULL journal and watermark guards. Preflight skips OverlayFS checks when `KARYON_THIN_POOL` is active.
@@ -26,7 +27,7 @@ Karyon is a Linux-native execution platform for AI agents and multi-agent worklo
   - Detached `setsid` `karyon internal-shim` (`oom_score_adj = -999`) with persistent `MAP_SHARED` `events.ring` and resident container handoff so turns survive `karyon-node` `SIGTERM` and `SIGKILL` restarts.
 - **Zero-secret host governance (`karyon-broker`, `karyon-hub`).**
   - Upstream LLM secrets stay in the encrypted host Vault and never enter guest environments. Per-Capsule UDS `Broker` proxies enforce origin-bound Ed25519 tokens, SSRF rules, and local `Budget Pool` quota slices.
-  - Host `Hub` UDS proxies enforce scoped `Capability Grant` rules and Git push branch restrictions.
+  - Host `Hub` UDS proxies enforce scoped `Capability Grant` rules, zero-token Git Smart-HTTP ref-scoped push to both local bare repositories and remote HTTPS upstreams (`git-remotes.json` with host Vault auth, DNS pinning, redirect blocking, SSRF checks, and durable unknown-outcome reconciliation), and upstream HTTPS MCP tool relay (`mcp-servers.json` with per-tool `on_demand` vs `approval_required` policy and Node-to-Control approval bridging).
 - **Observability and live streams.**
   - Prometheus `/metrics` on both `karyon server` and `karyon node`, paired with ready-to-use alert rules in [deploy/observability/prometheus-alerts.yml](deploy/observability/prometheus-alerts.yml) and a Grafana dashboard in [deploy/observability/grafana-dashboard.json](deploy/observability/grafana-dashboard.json).
   - W3C `traceparent` propagation, SHA-256 hash-chained audit logs (`GET /v1/audit`), bounded SSE (`?follow=true`, `Last-Event-ID`, `evictionGap`), WebSocket PTY (`TIOCSWINSZ`), and bidirectional TCP `port-forward`.
@@ -120,6 +121,11 @@ karyon cluster member replace --remove-raft-id 2 --add-raft-id 4 --rpc-addr 10.0
 karyon cert rotate --role server --ca-dir /etc/karyon/ca --out-dir /etc/karyon/tls
 karyon node drain --node-id node-01 --api-url https://10.0.1.11:7788
 
+# Audit hash-chain verification and multi-tenant Budget Pool management
+karyon audit verify --api-url https://10.0.1.11:7788 --ca-cert /etc/karyon/tls/ca.cert.der
+karyon budget create --pool-id team-core --max-cost-micro-usd 50000000 --namespace core-eng --api-url https://10.0.1.11:7788
+karyon budget get --pool-id team-core --api-url https://10.0.1.11:7788
+
 # Offline voter rebuild from a verified backup cutpoint
 karyon restore-cutpoint \
 	--cutpoint-dir /backup/bcp_<id> \
@@ -131,7 +137,7 @@ karyon restore-cutpoint \
 
 ## Official HA SDKs
 
-All four SDKs share contract fixtures in `sdks/fixtures/contract_fixtures.json`. Each client implements zero-sleep first-sweep failover across `baseUrls`, a default 5-second election-window jittered exponential backoff on `502`, `503`, `504`, and transport errors for idempotent calls and keyed writes (never replaying unkeyed non-idempotent writes or terminal statuses such as `409` or `500`), `Last-Event-ID` SSE resume, HMAC-SHA256 `Services` helpers, W3C `traceparent`, `.gitignore`-compliant snapshot upload, and WebSocket PTY.
+All four SDKs share contract fixtures in `sdks/fixtures/contract_fixtures.json`. Each client implements zero-sleep first-sweep failover across `baseUrls`, a default 5-second election-window jittered exponential backoff on `502`, `503`, `504`, and transport errors for idempotent calls and keyed writes (never replaying unkeyed non-idempotent writes or terminal statuses such as `409` or `500`), `ForkMany` and branch lineage, matrix `AgentJob` submission and scored verification reads, `Last-Event-ID` SSE resume for Capsule and approval streams, `Capability Grant` issue and revoke, `Budget Pool` management, paginated audit reads, HMAC-SHA256 `Services` helpers, W3C `traceparent`, `.gitignore`-compliant snapshot upload, WebSocket PTY, and binary WebSocket `port-forward`.
 
 | Language | Path | Runtime and dependencies |
 | --- | --- | --- |
@@ -139,6 +145,18 @@ All four SDKs share contract fixtures in `sdks/fixtures/contract_fixtures.json`.
 | Go | `sdks/go` (`github.com/karyon-sh/karyon-go`) | `CGO_ENABLED=0`, zero third-party dependencies |
 | TypeScript | `sdks/typescript` (`@karyon/sdk`) | Node `>= 22`, zero runtime dependencies |
 | Python | `sdks/python` (`karyon`) | Sync and async clients (`httpx` and `pydantic` only) |
+
+## Production blueprints
+
+Runnable reference templates live under `examples/`, each with unit tests and an end-to-end Linux `smoke.sh` script.
+
+| Scenario | Blueprint | Core capabilities |
+| --- | --- | --- |
+| CVE and dependency remediation factory | [examples/cve-remediation-factory](examples/cve-remediation-factory/README.md) | `AgentJob` `protectedTestPaths`, zero-token Hub HTTPS Git push to `refs/heads/karyon-fix/*`, PR hook summary |
+| 24/7 AIOps incident responder | [examples/aiops-incident-responder](examples/aiops-incident-responder/README.md) | Alertmanager and PagerDuty HMAC adapter, `AgentService` deduplication, upstream MCP read/write split, signed ChatOps approval SSE bridge |
+| Air-gapped regulated multi-team platform | [examples/airgapped-multi-team](examples/airgapped-multi-team/README.md) | Offline OCI load, 3-node `systemd`, internal `broker-routes.json` and `git-remotes.json`, department `Budget Pool` provisioning, daily `karyon audit verify` |
+| Speculative multi-branch workbench | [examples/speculative-branch-workbench](examples/speculative-branch-workbench/README.md) | Node 22 zero-dependency UI and proxy, `ForkMany` branch tree, live HTTP previews via `port-forward`, WebSocket PTY, archive export |
+| Anti-cheat agent evaluation CI | [examples/agent-eval-ci](examples/agent-eval-ci/README.md) | Python SDK matrix `AgentJob` runner, `.karyon-verifier-score.json` scoring, tamper and pass-rate CI gate, JSON/CSV/Markdown reports |
 
 ## Verification and qualification
 
@@ -148,20 +166,22 @@ Run the core lint, Clippy (`-D warnings`), repository invariants, and control-pl
 bash scripts/ci_lint.sh
 ```
 
-Run root kernel qualification suites on a native Linux filesystem (`ext4` or `xfs`):
+Run root kernel qualification suites and the release sign-off harness on a native Linux filesystem (`ext4` or `xfs`):
 
 ```bash
 sudo bash scripts/qualify/run_chaos_suite.sh
 sudo bash scripts/qualify/run_latency_qualification.sh
 sudo bash scripts/qualify/run_crash_oracle.sh
+sudo bash scripts/qualify/run_release_signoff.sh --profile release --out-dir /var/tmp/karyon-signoff
+python3 scripts/qualify/verify_signoff_bundle.py --verify /var/tmp/karyon-signoff --require-release
 ```
 
 GitHub Actions workflows live in [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
 
 ### Measured highlights
 
-- **Local WSL2 (`Linux 6.18.58.1`, native ext4).** `bash scripts/ci_lint.sh`, OpenRaft (`192` default and `194` `serde,storage-v2` tests), all 4 SDK suites (`Rust 13/13`, `Go` pass with `go vet`, `TypeScript 13/13`, `Python 51/51`), 3-node total-destruction disaster rebuild (`production_recovery` 3/3), 60-layer OverlayFS `lowerdir+` mount beyond 4,500 bytes (`overlay_same_disk` 2/2), and release dual-backend S1 smoke (`450` concurrent capsules across OverlayFS and `dm-thin`, zero leaked mounts or dm devices) all pass.
-- **3-AZ GCP qualification (`5` VMs across `us-central1-a/b/f`, `Linux 7.0.0-1022-gcp`, `CONFIG_HZ=1000`).** Verified rolling upgrades, 64-concurrency throughput median `15,373 req/s`, 240,000 fixed-rate writes with `p99 5.54 ms` and `max 15.61 ms` (`0` TCP retransmits), `10/10` paired backup P95 pass, all 6 fault drills including real `fanotify` plus `pidfd` snapshot publish crash recovery, `1,447,736`-row 3-replica SHA-256 identity, and native gates `C1`, `C2`, `C3`, `HOT`, and `S2`. Target hardware sign-off remains required for full 30,000-sample dual-backend `S1`, single-SSD `member-pairs`, and a full 72-hour soak on the final release artifact.
+- **Local WSL2 (`Linux 6.18.58.1`, native ext4).** `bash scripts/ci_lint.sh`, OpenRaft (`192` default and `194` `serde,storage-v2` tests), all 4 SDK suites (`Rust 19/19`, `Go 32/32` with `go vet`, `TypeScript 31/31`, `Python 92/92` with `-W error`), 3-node disaster rebuild (`production_recovery` 3/3), 60-layer OverlayFS `lowerdir+` mount beyond 4,500 bytes (`overlay_same_disk` 2/2), Hub HTTPS Git proxy (`5.81 ms` median overhead for 100 KiB push), Hub upstream MCP relay (`0.591 ms` p95 overhead) with 3-node approval SSE failover (`6.185 ms` p95 approve-to-grant), 8-candidate matrix `AgentJob` scoring (`-2.31%` median delta), `karyon audit verify` on 10,000 events (`16.15 ms` median), release sign-off smoke (`member-pairs` `0.70%` degradation, `450` concurrent capsules across OverlayFS and `dm-thin`), and all 5 production blueprint `smoke.sh` suites pass with zero leaked mounts, dm devices, or shims.
+- **3-AZ GCP qualification (`5` VMs across `us-central1-a/b/f`, `Linux 7.0.0-1022-gcp`, `CONFIG_HZ=1000`).** Verified rolling upgrades, 64-concurrency throughput median `15,373 req/s`, 240,000 fixed-rate writes with `p99 5.54 ms` and `max 15.61 ms` (`0` TCP retransmits), `10/10` paired backup P95 pass, all 6 fault drills including real `fanotify` plus `pidfd` snapshot publish crash recovery, `1,447,736`-row 3-replica SHA-256 identity, and native gates `C1`, `C2`, `C3`, `HOT`, and `S2`. Target hardware sign-off remains required via `scripts/qualify/run_release_signoff.sh --profile release` for full 30,000-sample dual-backend `S1`, single-SSD 10-pair `member-pairs`, and a 72-hour soak on the final release artifact.
 
 ## Repository layout
 
@@ -176,8 +196,9 @@ GitHub Actions workflows live in [.github/workflows/ci.yml](.github/workflows/ci
 - `crates/karyon-cli`: Single `karyon` binary, `ratatui` TUI, certificate and DR commands, and qualification test suites.
 - `vendor/openraft`: Local `OpenRaft 0.9.26` patches documented in [vendor/openraft/KARYON.md](vendor/openraft/KARYON.md).
 - `sdks/{rust,go,typescript,python}`: Official HA SDKs and shared fixtures.
+- `examples/`: Five runnable production blueprints covering CVE remediation, AIOps incident triage, air-gapped multi-team deployment, speculative branch workbench, and agent evaluation CI.
 - `deploy/systemd` and `deploy/observability`: Production `systemd` units, Prometheus alerting rules, and Grafana dashboard.
-- `scripts/` and `.github/workflows/`: Lint, qualification, portable Linux release build scripts, and CI/Release workflows.
+- `scripts/` and `.github/workflows/`: Lint, qualification, release sign-off harness, portable Linux release build scripts, and CI/Release workflows.
 
 ## License
 

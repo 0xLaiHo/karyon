@@ -1,0 +1,11 @@
+{
+  "platform": {
+    "url": "https://gitlab.corp.internal/platform/runtime.git",
+    "vaultCredentialId": "corp-git",
+    "username": "karyon-bot",
+    "authScheme": "basic",
+    "objectFormat": "sha1",
+    "allowPrivateNetwork": true,
+    "caCertPath": "/etc/karyon/git-ca.pem"
+  }
+}

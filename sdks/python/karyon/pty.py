@@ -1,17 +1,27 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 import socket
 import ssl
 import struct
 import threading
+from http.client import HTTPConnection, parse_headers
 from typing import Optional, Sequence
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 _WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class WebSocketUpgradeError(ConnectionError):
+    def __init__(self, status_code: int, retry_after: str = "") -> None:
+        super().__init__(f"WebSocket upgrade rejected (HTTP {status_code})")
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class PtySession:
@@ -69,6 +79,10 @@ class PtySession:
 
     def read(self) -> Optional[bytes]:
         """Reads the next PTY output payload chunk, returning None on WebSocket close."""
+        return self._read_message(allow_text=True)
+
+    def _read_message(self, *, allow_text: bool) -> Optional[bytes]:
+        fragments: Optional[bytearray] = None
         while True:
             try:
                 hdr = self._read_exact(2)
@@ -85,8 +99,20 @@ class PtySession:
             payload = self._read_exact(plen) if plen > 0 else b""
             if masked and payload:
                 payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x01 and not allow_text:
+                raise OSError("expected a binary port-forward frame")
             if opcode in (0x01, 0x02):
-                return payload
+                if fragments is not None:
+                    raise OSError("expected a WebSocket continuation frame")
+                if hdr[0] & 0x80:
+                    return payload
+                fragments = bytearray(payload)
+            if opcode == 0x00:
+                if fragments is None:
+                    raise OSError("unexpected WebSocket continuation frame")
+                fragments.extend(payload)
+                if hdr[0] & 0x80:
+                    return bytes(fragments)
             if opcode == 0x08:
                 return None
             if opcode == 0x09:  # Ping -> Pong
@@ -109,15 +135,61 @@ class PtySession:
             pass
 
 
+class PortForwardSession:
+    """A binary WebSocket tunnel. Use aread/awrite for nonblocking asyncio I/O."""
+
+    def __init__(self, session: PtySession) -> None:
+        self._session = session
+
+    def __enter__(self) -> PortForwardSession:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def read(self) -> Optional[bytes]:
+        """Read the next binary message, or None when the peer closes the tunnel."""
+        return self._session._read_message(allow_text=False)
+
+    def write(self, data: bytes) -> None:
+        if not isinstance(data, bytes):
+            raise TypeError("port forwarding requires bytes")
+        self._session.write(data)
+
+    def close(self) -> None:
+        self._session.close()
+
+    async def __aenter__(self) -> PortForwardSession:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
+
+    async def aread(self) -> Optional[bytes]:
+        return await asyncio.to_thread(self.read)
+
+    async def awrite(self, data: bytes) -> None:
+        await asyncio.to_thread(self.write, data)
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
+
+
 def dial_pty_websocket(
     base_url: str,
     path_and_query: str,
     headers: dict[str, str],
     timeout: float = 30.0,
+    *,
+    ssl_context: Optional[ssl.SSLContext] = None,
+    session_timeout: Optional[float] = None,
 ) -> PtySession:
-    parsed = urlparse(f"{base_url.rstrip('/')}{path_and_query}")
+    """Perform the shared PTY and port-forward handshake, preserving buffered frames."""
+    parsed = urlsplit(f"{base_url.rstrip('/')}{path_and_query}")
+    if parsed.scheme not in ("http", "https", "ws", "wss") or not parsed.hostname:
+        raise ValueError("invalid WebSocket server URL")
     use_tls = parsed.scheme in ("https", "wss")
-    host = parsed.hostname or "127.0.0.1"
+    host = parsed.hostname
     port = parsed.port or (443 if use_tls else 80)
     req_path = parsed.path or "/"
     if parsed.query:
@@ -126,7 +198,7 @@ def dial_pty_websocket(
     sock = socket.create_connection((host, port), timeout=timeout)
     try:
         if use_tls:
-            ctx = ssl.create_default_context()
+            ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
             sock = ctx.wrap_socket(sock, server_hostname=host)
 
         sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -134,49 +206,44 @@ def dial_pty_websocket(
             hashlib.sha1((sec_key + _WS_MAGIC_GUID).encode("ascii")).digest()
         ).decode("ascii")
 
-        lines = [
-            f"GET {req_path} HTTP/1.1",
-            f"Host: {parsed.netloc}",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            f"Sec-WebSocket-Key: {sec_key}",
-            "Sec-WebSocket-Version: 13",
-        ]
-        for k, v in headers.items():
-            lines.append(f"{k}: {v}")
-        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
-        sock.sendall(raw_req)
-
+        # Use the standard HTTP serializer to validate the request target and headers.
+        request = HTTPConnection(host, port)
+        request.sock = sock
+        request.request("GET", req_path, headers={
+            **headers, "Host": parsed.netloc, "Upgrade": "websocket", "Connection": "Upgrade",
+            "Sec-WebSocket-Key": sec_key, "Sec-WebSocket-Version": "13",
+        })
+        request.sock = None  # The upgrade reader and then PtySession own the connection.
         buf = bytearray()
         while b"\r\n\r\n" not in buf:
             chunk = sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("EOF before WebSocket upgrade response")
+            if not chunk or len(buf) >= 65536:
+                raise ConnectionError("incomplete or oversized WebSocket upgrade response")
             buf.extend(chunk)
-
-        sep = buf.index(b"\r\n\r\n")
-        header_block = bytes(buf[:sep]).decode("iso-8859-1")
-        remainder = bytes(buf[sep + 4 :])
-        header_lines = header_block.split("\r\n")
-        status_parts = header_lines[0].split(" ", 2)
-        status_code = int(status_parts[1]) if len(status_parts) >= 2 else 0
-        if status_code != 101:
-            raise ConnectionError(f"WebSocket upgrade rejected (HTTP {status_code})")
-
-        resp_headers: dict[str, str] = {}
-        for line in header_lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                resp_headers[k.strip().lower()] = v.strip()
-        if resp_headers.get("sec-websocket-accept") != expected_accept:
-            raise ConnectionError("invalid Sec-WebSocket-Accept header")
-
-        return PtySession(sock, remainder)
-    except Exception:
-        try:
-            sock.close()
-        except OSError:
-            pass
+        head, _, remainder = buf.partition(b"\r\n\r\n")
+        status_line, _, header_bytes = head.partition(b"\r\n")
+        status = status_line.split()
+        if len(status) < 2 or not status[1].isdigit():
+            raise ConnectionError("invalid WebSocket upgrade response")
+        response_headers = parse_headers(io.BytesIO(header_bytes))
+        if status[1] != b"101":
+            raise WebSocketUpgradeError(int(status[1]), response_headers.get("Retry-After", ""))
+        connections = ",".join(response_headers.get_all("Connection", [])).lower().split(",")
+        if (
+            status[0] != b"HTTP/1.1"
+            or response_headers.get_all("Sec-WebSocket-Accept") != [expected_accept]
+            or response_headers.get("Upgrade", "").strip().lower() != "websocket"
+            or "upgrade" not in [token.strip() for token in connections]
+            or "Sec-WebSocket-Extensions" in response_headers
+            or "Sec-WebSocket-Protocol" in response_headers
+        ):
+            raise ConnectionError("invalid WebSocket upgrade headers")
+        # A shortened election timeout applies only to the handshake.
+        if session_timeout is not None:
+            sock.settimeout(session_timeout)
+        return PtySession(sock, bytes(remainder))
+    except BaseException:
+        sock.close()
         raise
 
 
@@ -186,13 +253,17 @@ def open_pty_with_failover(
     path_and_query: str,
     headers: dict[str, str],
     timeout: float = 30.0,
+    *,
+    ssl_context: Optional[ssl.SSLContext] = None,
 ) -> tuple[PtySession, int]:
     last_err: Optional[Exception] = None
     count = len(seeds)
     for off in range(count):
         idx = (start_idx + off) % count
         try:
-            sess = dial_pty_websocket(seeds[idx], path_and_query, headers, timeout=timeout)
+            sess = dial_pty_websocket(
+                seeds[idx], path_and_query, headers, timeout, ssl_context=ssl_context
+            )
             return sess, idx
         except Exception as exc:
             last_err = exc

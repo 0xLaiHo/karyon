@@ -327,6 +327,17 @@ pub enum ControlCommand {
         preallocated_child_id: CapsuleId,
         timeout_ms: u64,
     },
+    /// Commit the request metadata before the asynchronous storage receipt arrives.
+    /// Existing EnqueueFork commands continue to represent unlabeled requests.
+    CommitForkIntent {
+        fork_key: ForkKey,
+        parent_id: CapsuleId,
+        params_digest: String,
+        preallocated_child_id: CapsuleId,
+        timeout_ms: u64,
+        #[serde(default)]
+        branch_label: Option<String>,
+    },
     CommitFork {
         fork_key: ForkKey,
         receipt: Box<ForkStorageReceipt>,
@@ -335,6 +346,13 @@ pub enum ControlCommand {
         fork_key: ForkKey,
         params_digest: String,
         receipt: Box<ForkManyStorageReceipt>,
+    },
+    CommitForkManyWithLabel {
+        fork_key: ForkKey,
+        params_digest: String,
+        receipt: Box<ForkManyStorageReceipt>,
+        #[serde(default)]
+        branch_label: Option<String>,
     },
     ResolveForkManyStage {
         node_id: NodeId,

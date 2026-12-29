@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import hmac
 import io
@@ -9,28 +8,34 @@ import json
 import os
 import random
 import re
-import socket
 import ssl
 import tarfile
 import tempfile
 import time
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import contextmanager
-from http.client import HTTPConnection, HTTPException, parse_headers
+from http.client import HTTPException
 from pathlib import Path
-from typing import Any, BinaryIO, Optional
-from urllib.parse import quote, urlencode, urlsplit
+from typing import Any, BinaryIO, Generic, Optional, TypeVar
+from urllib.parse import quote, urlencode
 
 import httpx
-from pydantic import Field
+from pydantic import Field, ValidationError
+from pydantic.alias_generators import to_camel
 
 from .models import (
     AcquireResponse,
+    ApprovalEvent,
+    ApprovalRequest,
+    AuditListResponse,
+    BudgetPoolSpec,
     BudgetPoolState,
     CamelModel,
     CapabilityGrant,
     CapsuleRecord,
     CapsuleSpec,
+    ForkManyOutcome,
+    ForkManyRequestParams,
     ForkOutcome,
     ForkRequestParams,
     JobArchiveResponse,
@@ -42,10 +47,18 @@ from .models import (
     SseFrame,
     SubmitJobRequest,
 )
-from .pty import PtySession, dial_pty_websocket, open_pty_with_failover
+from .pty import (
+    PortForwardSession,
+    PtySession,
+    WebSocketUpgradeError,
+    dial_pty_websocket,
+    open_pty_with_failover,
+)
 
 DEFAULT_SNAPSHOT_MAX_BYTES = 512 * 1024 * 1024
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
+_APPROVAL_EVENTS_PATH = "/v1/approvals/events?follow=true"
+_EventT = TypeVar("_EventT", KaryonEvent, ApprovalEvent)
 
 
 class SnapshotChecksumError(ValueError):
@@ -106,59 +119,6 @@ def _build_ssl_context(
     # Karyon's cluster certificates may omit the Authority Key Identifier.
     ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
     return ctx
-
-
-def _open_pty_with_ssl_context(
-    base: str, path: str, headers: dict[str, str], timeout: float, context: ssl.SSLContext
-) -> PtySession:
-    url = urlsplit(base + path)
-    if url.scheme in ("http", "ws"):
-        return dial_pty_websocket(base, path, headers, timeout)
-    if url.scheme not in ("https", "wss"):
-        raise ValueError(f"unsupported PTY URL scheme: {url.scheme}")
-    host = url.hostname
-    if not host:
-        raise ValueError("missing PTY server hostname")
-    # wrap_socket transfers the connected descriptor to the SSLSocket on success.
-    with socket.create_connection((host, url.port or 443), timeout=timeout) as raw:
-        sock = context.wrap_socket(raw, server_hostname=host)
-    try:
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        # Use the standard HTTP serializer to validate the request target and headers.
-        request = HTTPConnection(host, url.port or 443)
-        request.sock = sock
-        request.request("GET", url.path + "?" + url.query, headers={
-            **headers, "Host": url.netloc, "Upgrade": "websocket", "Connection": "Upgrade",
-            "Sec-WebSocket-Key": key, "Sec-WebSocket-Version": "13",
-        })
-        request.sock = None  # The upgrade reader and then PtySession own the connection.
-        buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
-            if not chunk or len(buf) >= 65536:
-                raise ConnectionError("incomplete or oversized WebSocket upgrade response")
-            buf.extend(chunk)
-        head, _, remainder = buf.partition(b"\r\n\r\n")
-        status_line, _, header_bytes = head.partition(b"\r\n")
-        if status_line.split()[:2] != [b"HTTP/1.1", b"101"]:
-            raise ConnectionError(f"WebSocket upgrade rejected ({status_line.decode('iso-8859-1')})")
-        response_headers = parse_headers(io.BytesIO(header_bytes))
-        expected = base64.b64encode(
-            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-        ).decode()
-        connections = ",".join(response_headers.get_all("Connection", [])).lower().split(",")
-        if (
-            response_headers.get_all("Sec-WebSocket-Accept") != [expected]
-            or response_headers.get("Upgrade", "").strip().lower() != "websocket"
-            or "upgrade" not in [token.strip() for token in connections]
-            or "Sec-WebSocket-Extensions" in response_headers
-            or "Sec-WebSocket-Protocol" in response_headers
-        ):
-            raise ConnectionError("invalid WebSocket upgrade headers")
-        return PtySession(sock, bytes(remainder))
-    except BaseException:
-        sock.close()
-        raise
 
 
 @contextmanager
@@ -265,11 +225,10 @@ class _Failover:
         self._base_delay = 0.05
         self._retry_after = 0.0
 
-    def _delay(self, response: Optional[httpx.Response]) -> float:
-        if response is not None:
-            seconds = response.headers.get("Retry-After", "").strip()
-            if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", seconds):
-                self._retry_after = max(self._retry_after, min(float(seconds), 0.5))
+    def _delay(self, retry_after: str) -> float:
+        seconds = retry_after.strip()
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", seconds):
+            self._retry_after = max(self._retry_after, min(float(seconds), 0.5))
         self._seeds_left -= 1
         if self._seeds_left:
             return 0.0
@@ -287,14 +246,14 @@ class _Failover:
         self.index = (self.index + 1) % self._size
         return True
 
-    def retry(self, response: Optional[httpx.Response] = None) -> bool:
-        delay = self._delay(response)
+    def retry(self, retry_after: str = "") -> bool:
+        delay = self._delay(retry_after)
         if delay > 0:
             time.sleep(delay)
         return self._advance()
 
-    async def aretry(self, response: Optional[httpx.Response] = None) -> bool:
-        delay = self._delay(response)
+    async def aretry(self, retry_after: str = "") -> bool:
+        delay = self._delay(retry_after)
         if delay > 0:
             await asyncio.sleep(delay)
         return self._advance()
@@ -304,7 +263,7 @@ class _Failover:
             return False
         if response.status_code in _RETRYABLE_STATUSES:
             response.close()
-            if self.retry(response):
+            if self.retry(response.headers.get("Retry-After", "")):
                 return True
         raise KaryonAPIError(response.status_code, f"{response.request.url.path}: {response.reason_phrase}")
 
@@ -313,9 +272,77 @@ class _Failover:
             return False
         if response.status_code in _RETRYABLE_STATUSES:
             await response.aclose()
-            if await self.aretry(response):
+            if await self.aretry(response.headers.get("Retry-After", "")):
                 return True
         raise KaryonAPIError(response.status_code, f"{response.request.url.path}: {response.reason_phrase}")
+
+
+def _open_port_forward(
+    client: KaryonClient | AsyncKaryonClient, capsule_id: str, remote_port: int
+) -> PortForwardSession:
+    if type(remote_port) is not int or not 1 <= remote_port <= 65535:
+        raise ValueError("remote_port must be an integer between 1 and 65535")
+    path = f"/v1/capsules/{quote(capsule_id, safe='')}/port-forward?port={remote_port}"
+    headers = _default_headers(client.namespace, client.api_key, client.traceparent)
+    failover = _Failover(client)
+    while True:
+        base = client.base_urls[failover.index]
+        try:
+            session = dial_pty_websocket(
+                base, path, headers, failover.timeout,
+                ssl_context=client._ssl_context, session_timeout=client.timeout,
+            )
+        except WebSocketUpgradeError as exc:
+            if exc.status_code in _RETRYABLE_STATUSES and failover.retry(exc.retry_after):
+                continue
+            raise KaryonAPIError(exc.status_code, str(exc)) from exc
+        except (OSError, HTTPException, ValueError) as exc:
+            if failover.retry():
+                continue
+            raise ConnectionError("open port forward failed across all server seeds") from exc
+        client._set_active_seed(failover.index)
+        return PortForwardSession(session)
+
+
+def _job_body(req: SubmitJobRequest) -> dict[str, Any]:
+    # Mutable defaults may have been filled in place without setting the field.
+    body = req.model_dump(by_alias=True, exclude_none=True)
+    for name in ("baseline_files", "candidate_turns"):
+        if name not in req.model_fields_set and not getattr(req, name):
+            body.pop(to_camel(name))
+    # Preserve explicit nulls in the submission, but omit absent turn overrides.
+    for name in ("name", "parent_capsule_id", "baseline_workspace_dir", "template"):
+        if name in req.model_fields_set:
+            body.setdefault(to_camel(name), None)
+    return body
+
+
+def _approval_body(
+    scope_override: Optional[dict[str, Any]], expires_at_ms: Optional[int]
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"scopeOverride": scope_override}
+    if expires_at_ms is not None:
+        body["expiresAtMs"] = expires_at_ms
+    return body
+
+
+def _audit_params(
+    after_seq: Optional[int], limit: Optional[int], verify: Optional[bool]
+) -> dict[str, Any]:
+    params = {"after_seq": after_seq, "limit": limit, "verify": verify}
+    return {key: value for key, value in params.items() if value is not None}
+
+
+def _unknown_pool_outcome(spec: BudgetPoolSpec) -> KaryonAPIError:
+    return KaryonAPIError(503, f"Budget pool write outcome unknown for {spec.pool_id!r}")
+
+
+def _verify_pool(namespace: str, spec: BudgetPoolSpec, pool: BudgetPoolState) -> BudgetPoolState:
+    if pool.pool_id != spec.pool_id or pool.namespace != namespace:
+        raise _unknown_pool_outcome(spec)
+    if (pool.max_cost_micro_usd, pool.pricing_version) != (spec.max_cost_micro_usd, spec.pricing_version):
+        raise KaryonAPIError(409, "poolId already bound to different creation parameters")
+    return pool
 
 
 def _sign_webhook_payload(webhook_secret: str, raw_body: bytes) -> str:
@@ -384,6 +411,47 @@ async def _aiter_sse_frames_from_lines(lines: AsyncIterator[str]) -> AsyncIterat
 
     if frame_id is not None or event is not None or data_lines:
         yield SseFrame(id=frame_id, event=event, data="\n".join(data_lines))
+
+
+class _LiveEventCursor(Generic[_EventT]):
+    """Shared resume and reconnect policy for sync and async live streams."""
+
+    def __init__(
+        self, event_type: type[_EventT], after_seq: int, max_reconnects: Optional[int], seeds: int
+    ) -> None:
+        self.event_type: type[_EventT] = event_type
+        self.seq = after_seq
+        self._limit = 16 * seeds if max_reconnects is None else max_reconnects
+        self._reset_on_progress = max_reconnects is None
+        self._remaining = self._limit
+
+    def connected(self) -> None:
+        # Capsule streams have always counted consecutive connection failures.
+        if self.event_type is KaryonEvent:
+            self._remaining = self._limit
+
+    def take_retry(self) -> bool:
+        if self._remaining <= 0:
+            return False
+        self._remaining -= 1
+        return True
+
+    def parse(self, frame: SseFrame) -> Optional[_EventT]:
+        if self.event_type is ApprovalEvent and frame.event == "evictionGap":
+            # Approval transitions are durable. Resume without advancing past the gap.
+            raise httpx.ReadError("approval stream evicted events")
+        if not frame.data.strip():
+            return None
+        event = self.event_type.model_validate(json.loads(frame.data))
+        if event.seq > self.seq:
+            self.seq = event.seq
+        elif self.event_type is ApprovalEvent:
+            return None  # A seed replayed an already delivered approval.
+        elif frame.id and frame.id.isdigit():
+            self.seq = max(self.seq, int(frame.id))
+        if self._reset_on_progress:
+            self._remaining = self._limit
+        return event
 
 
 class _GitIgnoreRule:
@@ -641,8 +709,9 @@ class KaryonClient:
                     raise
                 continue
 
-            if retryable and resp.status_code in _RETRYABLE_STATUSES and failover.retry(resp):
-                continue
+            if retryable and resp.status_code in _RETRYABLE_STATUSES:
+                if failover.retry(resp.headers.get("Retry-After", "")):
+                    continue
 
             self._set_active_seed(failover.index)
             _raise_for_api_error(resp)
@@ -768,6 +837,30 @@ class KaryonClient:
         )
         return ForkOutcome.model_validate(resp.json())
 
+    def fork_many_capsule(
+        self, parent_id: str, idempotency_key: str, params: ForkManyRequestParams
+    ) -> ForkManyOutcome:
+        resp = self._request_with_failover(
+            "POST",
+            f"/v1/capsules/{quote(parent_id, safe='')}/fork-many",
+            json_body=params.model_dump(by_alias=True, exclude_none=True),
+            headers={"Idempotency-Key": idempotency_key},
+        )
+        return ForkManyOutcome.model_validate(resp.json())
+
+    def issue_grant(self, capsule_id: str, grant: CapabilityGrant | dict[str, Any]) -> None:
+        self._request_with_failover(
+            "POST",
+            f"/v1/capsules/{quote(capsule_id, safe='')}/grants",
+            json_body=CapabilityGrant.model_validate(grant).model_dump(by_alias=True),
+        )
+
+    def revoke_grant(self, capsule_id: str, grant_id: str) -> None:
+        self._request_with_failover(
+            "POST",
+            f"/v1/capsules/{quote(capsule_id, safe='')}/grants/{quote(grant_id, safe='')}/revoke",
+        )
+
     def run_turn(self, capsule_id: str, prompt: str) -> dict[str, Any]:
         resp = self._request_with_failover(
             "POST",
@@ -801,6 +894,25 @@ class KaryonClient:
                 if not failover.retry():
                     raise
 
+    def iter_approval_events(self, after_seq: int = 0) -> Iterator[ApprovalEvent]:
+        """Follow approval transitions after the given sequence until the stream ends."""
+        return self._iter_live_events(
+            _APPROVAL_EVENTS_PATH, ApprovalEvent, after_seq, reconnect_on_eof=False
+        )
+
+    def iter_approval_events_ha(
+        self,
+        after_seq: int = 0,
+        *,
+        max_reconnects: Optional[int] = None,
+        reconnect_delay: float = 0.05,
+    ) -> Iterator[ApprovalEvent]:
+        """Resume durable approval transitions across seeds from the last delivered sequence."""
+        return self._iter_live_events(
+            _APPROVAL_EVENTS_PATH, ApprovalEvent, after_seq,
+            max_reconnects=max_reconnects, reconnect_delay=reconnect_delay,
+        )
+
     def iter_capsule_events_ha(
         self,
         capsule_id: str,
@@ -812,11 +924,23 @@ class KaryonClient:
         """Streams live pushed events (`?follow=true`) with automatic multi-Server failover
         and lossless `Last-Event-ID` resume when the active Server crashes mid-stream.
         The default retry limit allows 16 sweeps. An explicit limit counts individual reconnects."""
-        if max_reconnects is None:
-            max_reconnects = 16 * len(self.base_urls)
-        cursor = after_seq
         path = f"/v1/capsules/{quote(capsule_id, safe='')}/events?follow=true"
-        consecutive_failures = 0
+        return self._iter_live_events(
+            path, KaryonEvent, after_seq,
+            max_reconnects=max_reconnects, reconnect_delay=reconnect_delay,
+        )
+
+    def _iter_live_events(
+        self,
+        path: str,
+        event_type: type[_EventT],
+        after_seq: int,
+        *,
+        max_reconnects: Optional[int] = None,
+        reconnect_delay: float = 0.05,
+        reconnect_on_eof: bool = True,
+    ) -> Iterator[_EventT]:
+        cursor = _LiveEventCursor(event_type, after_seq, max_reconnects, len(self.base_urls))
         failover = _Failover(self)
 
         while True:
@@ -826,34 +950,24 @@ class KaryonClient:
                 with self._client.stream(
                     "GET",
                     f"{base}{path}",
-                    headers={"Accept": "text/event-stream", "Last-Event-ID": str(cursor)},
+                    headers={"Accept": "text/event-stream", "Last-Event-ID": str(cursor.seq)},
                     timeout=httpx.Timeout(failover.timeout, read=self.timeout),
                 ) as resp:
-                    if resp.status_code in _RETRYABLE_STATUSES:
-                        consecutive_failures += 1
-                        if consecutive_failures > max_reconnects:
-                            raise KaryonAPIError(resp.status_code, f"HTTP {resp.status_code} from {base}")
+                    if resp.status_code in _RETRYABLE_STATUSES and not cursor.take_retry():
+                        raise KaryonAPIError(resp.status_code, f"HTTP {resp.status_code} from {base}")
                     if failover.retry_stream(resp):
                         continue
                     self._set_active_seed(failover.index)
                     connected = True
-                    consecutive_failures = 0
+                    cursor.connected()
                     for frame in _iter_sse_frames_from_lines(resp.iter_lines()):
-                        if not frame.data.strip():
-                            continue
-                        ev = KaryonEvent.model_validate(json.loads(frame.data))
-                        if ev.seq > cursor:
-                            cursor = ev.seq
-                        elif frame.id and frame.id.isdigit() and int(frame.id) > cursor:
-                            cursor = int(frame.id)
-                        yield ev
-                # Clean EOF (server shutdown / upgrade)
-                if len(self.base_urls) <= 1 or consecutive_failures >= max_reconnects:
+                        event = cursor.parse(frame)
+                        if event is not None:
+                            yield event
+                if not reconnect_on_eof or len(self.base_urls) == 1 or not cursor.take_retry():
                     return
-                consecutive_failures += 1
             except httpx.TransportError:
-                consecutive_failures += 1
-                if consecutive_failures > max_reconnects:
+                if not cursor.take_retry():
                     raise
                 if not connected:
                     if not failover.retry():
@@ -863,6 +977,10 @@ class KaryonClient:
             self._set_active_seed(failover.index + 1)
             time.sleep(reconnect_delay)
             failover = _Failover(self)
+
+    def open_port_forward(self, capsule_id: str, remote_port: int) -> PortForwardSession:
+        """Open a binary TCP tunnel, failing over only during the WebSocket handshake."""
+        return _open_port_forward(self, capsule_id, remote_port)
 
     def open_pty(
         self,
@@ -881,26 +999,13 @@ class KaryonClient:
             q["cmd"] = json.dumps(list(command))
         path = f"/v1/capsules/{quote(capsule_id, safe='')}/pty?{urlencode(q)}"
         headers = _default_headers(self.namespace, self.api_key, self.traceparent)
-        if self._ssl_context is not None:
-            start = self._active_seed
-            for offset in range(len(self.base_urls)):
-                idx = (start + offset) % len(self.base_urls)
-                try:
-                    session = _open_pty_with_ssl_context(
-                        self.base_urls[idx], path, headers, self.timeout, self._ssl_context
-                    )
-                except (OSError, HTTPException, ValueError) as exc:
-                    if offset + 1 == len(self.base_urls):
-                        raise ConnectionError("open PTY failed across all server seeds") from exc
-                    continue
-                self._set_active_seed(idx)
-                return session
         sess, idx = open_pty_with_failover(
             self.base_urls,
             self._active_seed,
             path,
             headers,
             timeout=self.timeout,
+            ssl_context=self._ssl_context,
         )
         self._set_active_seed(idx)
         return sess
@@ -928,7 +1033,7 @@ class KaryonClient:
         resp = self._request_with_failover(
             "POST",
             "/v1/jobs",
-            json_body=req.model_dump(by_alias=True, exclude_none=True),
+            json_body=_job_body(req),
             headers={"Idempotency-Key": idempotency_key},
         )
         return JobRunRecord.model_validate(resp.json())
@@ -945,16 +1050,58 @@ class KaryonClient:
     def approve_scoped(
         self, approval_id: str, scope_override: Optional[dict[str, Any]] = None
     ) -> CapabilityGrant:
+        return self.approve_approval(approval_id, scope_override)
+
+    def approve_approval(
+        self,
+        approval_id: str,
+        scope_override: Optional[dict[str, Any]] = None,
+        expires_at_ms: Optional[int] = None,
+    ) -> CapabilityGrant:
         resp = self._request_with_failover(
             "POST",
             f"/v1/approvals/{quote(approval_id, safe='')}/approve",
-            json_body={"scopeOverride": scope_override},
+            json_body=_approval_body(scope_override, expires_at_ms),
         )
         return CapabilityGrant.model_validate(resp.json()["grant"])
+
+    def deny_approval(self, approval_id: str) -> ApprovalRequest:
+        resp = self._request_with_failover(
+            "POST", f"/v1/approvals/{quote(approval_id, safe='')}/deny"
+        )
+        return ApprovalRequest.model_validate(resp.json())
+
+    def create_budget_pool(self, spec: BudgetPoolSpec | dict[str, Any]) -> BudgetPoolState:
+        """Submit once. If the acknowledgement is lost, reconcile by reading the pool."""
+        spec = BudgetPoolSpec.model_validate(spec)
+        try:
+            resp = self._request_with_failover(
+                "POST", "/v1/budget-pools", json_body=spec.model_dump(by_alias=True)
+            )
+            pool = BudgetPoolState.model_validate_json(resp.content)
+        except (httpx.TransportError, httpx.DecodingError, KaryonAPIError, ValidationError) as exc:
+            if isinstance(exc, KaryonAPIError) and not 500 <= exc.status_code < 600:
+                raise
+            try:
+                pool = self.get_budget_pool(spec.pool_id)
+            except (httpx.TransportError, httpx.DecodingError, KaryonAPIError, ValueError) as read_error:
+                raise _unknown_pool_outcome(spec) from read_error
+        return _verify_pool(self.namespace, spec, pool)
 
     def get_budget_pool(self, pool_id: str) -> BudgetPoolState:
         resp = self._request_with_failover("GET", f"/v1/budget-pools/{quote(pool_id, safe='')}")
         return BudgetPoolState.model_validate(resp.json())
+
+    def list_audit_events(
+        self,
+        after_seq: Optional[int] = None,
+        limit: Optional[int] = None,
+        verify: Optional[bool] = None,
+    ) -> AuditListResponse:
+        resp = self._request_with_failover(
+            "GET", "/v1/audit", params=_audit_params(after_seq, limit, verify)
+        )
+        return AuditListResponse.model_validate(resp.json())
 
     def create_service(self, body: dict[str, Any]) -> dict[str, Any]:
         resp = self._request_with_failover("POST", "/v1/services", json_body=body)
@@ -1077,8 +1224,9 @@ class AsyncKaryonClient:
                     raise
                 continue
 
-            if retryable and resp.status_code in _RETRYABLE_STATUSES and await failover.aretry(resp):
-                continue
+            if retryable and resp.status_code in _RETRYABLE_STATUSES:
+                if await failover.aretry(resp.headers.get("Retry-After", "")):
+                    continue
 
             self._set_active_seed(failover.index)
             _raise_for_api_error(resp)
@@ -1218,6 +1366,30 @@ class AsyncKaryonClient:
         )
         return ForkOutcome.model_validate(resp.json())
 
+    async def fork_many_capsule(
+        self, parent_id: str, idempotency_key: str, params: ForkManyRequestParams
+    ) -> ForkManyOutcome:
+        resp = await self._request_with_failover(
+            "POST",
+            f"/v1/capsules/{quote(parent_id, safe='')}/fork-many",
+            json_body=params.model_dump(by_alias=True, exclude_none=True),
+            headers={"Idempotency-Key": idempotency_key},
+        )
+        return ForkManyOutcome.model_validate(resp.json())
+
+    async def issue_grant(self, capsule_id: str, grant: CapabilityGrant | dict[str, Any]) -> None:
+        await self._request_with_failover(
+            "POST",
+            f"/v1/capsules/{quote(capsule_id, safe='')}/grants",
+            json_body=CapabilityGrant.model_validate(grant).model_dump(by_alias=True),
+        )
+
+    async def revoke_grant(self, capsule_id: str, grant_id: str) -> None:
+        await self._request_with_failover(
+            "POST",
+            f"/v1/capsules/{quote(capsule_id, safe='')}/grants/{quote(grant_id, safe='')}/revoke",
+        )
+
     async def aiter_capsule_events(
         self, capsule_id: str, after_seq: int = 0
     ) -> AsyncIterator[KaryonEvent]:
@@ -1245,7 +1417,26 @@ class AsyncKaryonClient:
                 if not await failover.aretry():
                     raise
 
-    async def aiter_capsule_events_ha(
+    def aiter_approval_events(self, after_seq: int = 0) -> AsyncIterator[ApprovalEvent]:
+        """Follow approval transitions after the given sequence until the stream ends."""
+        return self._aiter_live_events(
+            _APPROVAL_EVENTS_PATH, ApprovalEvent, after_seq, reconnect_on_eof=False
+        )
+
+    def aiter_approval_events_ha(
+        self,
+        after_seq: int = 0,
+        *,
+        max_reconnects: Optional[int] = None,
+        reconnect_delay: float = 0.05,
+    ) -> AsyncIterator[ApprovalEvent]:
+        """Resume durable approval transitions across seeds from the last delivered sequence."""
+        return self._aiter_live_events(
+            _APPROVAL_EVENTS_PATH, ApprovalEvent, after_seq,
+            max_reconnects=max_reconnects, reconnect_delay=reconnect_delay,
+        )
+
+    def aiter_capsule_events_ha(
         self,
         capsule_id: str,
         after_seq: int = 0,
@@ -1253,11 +1444,23 @@ class AsyncKaryonClient:
         max_reconnects: Optional[int] = None,
         reconnect_delay: float = 0.05,
     ) -> AsyncIterator[KaryonEvent]:
-        if max_reconnects is None:
-            max_reconnects = 16 * len(self.base_urls)
-        cursor = after_seq
         path = f"/v1/capsules/{quote(capsule_id, safe='')}/events?follow=true"
-        consecutive_failures = 0
+        return self._aiter_live_events(
+            path, KaryonEvent, after_seq,
+            max_reconnects=max_reconnects, reconnect_delay=reconnect_delay,
+        )
+
+    async def _aiter_live_events(
+        self,
+        path: str,
+        event_type: type[_EventT],
+        after_seq: int,
+        *,
+        max_reconnects: Optional[int] = None,
+        reconnect_delay: float = 0.05,
+        reconnect_on_eof: bool = True,
+    ) -> AsyncIterator[_EventT]:
+        cursor = _LiveEventCursor(event_type, after_seq, max_reconnects, len(self.base_urls))
         failover = _Failover(self)
 
         while True:
@@ -1267,33 +1470,24 @@ class AsyncKaryonClient:
                 async with self._client.stream(
                     "GET",
                     f"{base}{path}",
-                    headers={"Accept": "text/event-stream", "Last-Event-ID": str(cursor)},
+                    headers={"Accept": "text/event-stream", "Last-Event-ID": str(cursor.seq)},
                     timeout=httpx.Timeout(failover.timeout, read=self.timeout),
                 ) as resp:
-                    if resp.status_code in _RETRYABLE_STATUSES:
-                        consecutive_failures += 1
-                        if consecutive_failures > max_reconnects:
-                            raise KaryonAPIError(resp.status_code, f"HTTP {resp.status_code} from {base}")
+                    if resp.status_code in _RETRYABLE_STATUSES and not cursor.take_retry():
+                        raise KaryonAPIError(resp.status_code, f"HTTP {resp.status_code} from {base}")
                     if await failover.aretry_stream(resp):
                         continue
                     self._set_active_seed(failover.index)
                     connected = True
-                    consecutive_failures = 0
+                    cursor.connected()
                     async for frame in _aiter_sse_frames_from_lines(resp.aiter_lines()):
-                        if not frame.data.strip():
-                            continue
-                        ev = KaryonEvent.model_validate(json.loads(frame.data))
-                        if ev.seq > cursor:
-                            cursor = ev.seq
-                        elif frame.id and frame.id.isdigit() and int(frame.id) > cursor:
-                            cursor = int(frame.id)
-                        yield ev
-                if len(self.base_urls) <= 1 or consecutive_failures >= max_reconnects:
+                        event = cursor.parse(frame)
+                        if event is not None:
+                            yield event
+                if not reconnect_on_eof or len(self.base_urls) == 1 or not cursor.take_retry():
                     return
-                consecutive_failures += 1
             except httpx.TransportError:
-                consecutive_failures += 1
-                if consecutive_failures > max_reconnects:
+                if not cursor.take_retry():
                     raise
                 if not connected:
                     if not await failover.aretry():
@@ -1302,6 +1496,10 @@ class AsyncKaryonClient:
             self._set_active_seed(failover.index + 1)
             await asyncio.sleep(reconnect_delay)
             failover = _Failover(self)
+
+    async def open_port_forward(self, capsule_id: str, remote_port: int) -> PortForwardSession:
+        """Open a binary TCP tunnel. Use aread/awrite on the session for asyncio I/O."""
+        return await asyncio.to_thread(_open_port_forward, self, capsule_id, remote_port)
 
     async def upload_snapshot_dir(
         self, directory: str | Path, max_bytes: int = DEFAULT_SNAPSHOT_MAX_BYTES
@@ -1320,10 +1518,71 @@ class AsyncKaryonClient:
         resp = await self._request_with_failover(
             "POST",
             "/v1/jobs",
-            json_body=req.model_dump(by_alias=True, exclude_none=True),
+            json_body=_job_body(req),
             headers={"Idempotency-Key": idempotency_key},
         )
         return JobRunRecord.model_validate(resp.json())
+
+    async def list_approvals(self, job_id: Optional[str] = None) -> list[ParkedJobApproval]:
+        params = {"jobId": job_id} if job_id else None
+        resp = await self._request_with_failover("GET", "/v1/approvals", params=params)
+        return [ParkedJobApproval.model_validate(x) for x in resp.json()]
+
+    async def approve_scoped(
+        self, approval_id: str, scope_override: Optional[dict[str, Any]] = None
+    ) -> CapabilityGrant:
+        return await self.approve_approval(approval_id, scope_override)
+
+    async def approve_approval(
+        self,
+        approval_id: str,
+        scope_override: Optional[dict[str, Any]] = None,
+        expires_at_ms: Optional[int] = None,
+    ) -> CapabilityGrant:
+        resp = await self._request_with_failover(
+            "POST",
+            f"/v1/approvals/{quote(approval_id, safe='')}/approve",
+            json_body=_approval_body(scope_override, expires_at_ms),
+        )
+        return CapabilityGrant.model_validate(resp.json()["grant"])
+
+    async def deny_approval(self, approval_id: str) -> ApprovalRequest:
+        resp = await self._request_with_failover(
+            "POST", f"/v1/approvals/{quote(approval_id, safe='')}/deny"
+        )
+        return ApprovalRequest.model_validate(resp.json())
+
+    async def create_budget_pool(self, spec: BudgetPoolSpec | dict[str, Any]) -> BudgetPoolState:
+        """Submit once. If the acknowledgement is lost, reconcile by reading the pool."""
+        spec = BudgetPoolSpec.model_validate(spec)
+        try:
+            resp = await self._request_with_failover(
+                "POST", "/v1/budget-pools", json_body=spec.model_dump(by_alias=True)
+            )
+            pool = BudgetPoolState.model_validate_json(resp.content)
+        except (httpx.TransportError, httpx.DecodingError, KaryonAPIError, ValidationError) as exc:
+            if isinstance(exc, KaryonAPIError) and not 500 <= exc.status_code < 600:
+                raise
+            try:
+                pool = await self.get_budget_pool(spec.pool_id)
+            except (httpx.TransportError, httpx.DecodingError, KaryonAPIError, ValueError) as read_error:
+                raise _unknown_pool_outcome(spec) from read_error
+        return _verify_pool(self.namespace, spec, pool)
+
+    async def get_budget_pool(self, pool_id: str) -> BudgetPoolState:
+        resp = await self._request_with_failover("GET", f"/v1/budget-pools/{quote(pool_id, safe='')}")
+        return BudgetPoolState.model_validate(resp.json())
+
+    async def list_audit_events(
+        self,
+        after_seq: Optional[int] = None,
+        limit: Optional[int] = None,
+        verify: Optional[bool] = None,
+    ) -> AuditListResponse:
+        resp = await self._request_with_failover(
+            "GET", "/v1/audit", params=_audit_params(after_seq, limit, verify)
+        )
+        return AuditListResponse.model_validate(resp.json())
 
     async def create_service(self, body: dict[str, Any]) -> dict[str, Any]:
         resp = await self._request_with_failover("POST", "/v1/services", json_body=body)

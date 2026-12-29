@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+/// Reserved at the workspace root for output from the isolated verifier.
+pub const VERIFIER_SCORE_FILE: &str = ".karyon-verifier-score.json";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PinnedProtectedPath {
@@ -72,7 +75,7 @@ pub struct WorkspaceDiff {
     pub diff_digest: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateVerification {
     pub candidate_index: usize,
@@ -84,6 +87,14 @@ pub struct CandidateVerification {
     pub stderr: String,
     pub tamper_attempts: Vec<ProtectedPathTamper>,
     pub mounted_ro_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metrics: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub spent_micro_usd: u64,
 }
 
 impl CandidateVerification {
@@ -254,6 +265,9 @@ pub fn compute_hook_free_workspace_diff(
     let mut hasher = Sha256::new();
     hasher.update(b"karyon-hook-free-diff-v1\0");
     for k in all_keys {
+        if Path::new(&k).starts_with(VERIFIER_SCORE_FILE) {
+            continue;
+        }
         match (base_files.get(&k), cand_files.get(&k)) {
             (None, Some(after)) => {
                 hasher.update(b"A:");

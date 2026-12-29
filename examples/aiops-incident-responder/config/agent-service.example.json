@@ -1,0 +1,21 @@
+{
+  "workloadId": "incident-responder",
+  "namespace": "default",
+  "template": {
+    "image": "local/incident-responder:1",
+    "agent": {
+      "driver": "exec",
+      "args": ["-c", "exec /opt/aiops/triage \"$1\"", "triage"]
+    },
+    "security": {
+      "capabilities": {
+        "onDemand": ["mcp:ops.read_metrics", "mcp:prom.query_range", "mcp:loki.tail_logs"],
+        "approvalRequired": ["mcp:ops.rollback_deploy", "mcp:ops.create_hotfix_pr"]
+      }
+    }
+  },
+  "dedupKeyExpression": "$.alert.fingerprint",
+  "webhookSecret": "REPLACE_BEFORE_CREATE",
+  "idleTtlMs": 900000,
+  "maxCostMicroUsd": 50000000
+}

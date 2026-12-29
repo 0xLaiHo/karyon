@@ -542,6 +542,9 @@ impl KaryonNode {
     }
 
     pub fn issue_local_grant(&self, grant: CapabilityGrant) {
+        if let Some(rt) = self.runtime.get() {
+            rt.grant_synced(&grant);
+        }
         self.hub.issue_grant(grant);
     }
 
@@ -887,6 +890,10 @@ impl KaryonNode {
                             n.handle_execute_fork_many(grant, &tx).await;
                         });
                     }
+                    // Preserve wire order when reconnect restores grants just before a revoke.
+                    ControlToNodeFrame::SyncGrant { .. } | ControlToNodeFrame::RevokeGrant { .. } => {
+                        n.handle_other_frame(frame, &tx).await;
+                    }
                     other => {
                         tokio::spawn(async move {
                             n.handle_other_frame(other, &tx).await;
@@ -1133,7 +1140,7 @@ impl KaryonNode {
                 }
             }
             ControlToNodeFrame::SyncGrant { request_id, grant } => {
-                self.hub.issue_grant(*grant);
+                self.issue_local_grant(*grant);
                 if let Some(req_id) = request_id {
                     let _ = tx.send(NodeToControlFrame::GrantAck {
                         request_id: req_id,
@@ -2927,7 +2934,7 @@ impl KaryonNode {
         capsule_id: &CapsuleId,
         prompt: &str,
         write_file: Option<(String, Vec<u8>)>,
-        workload: Option<(Epoch, bool)>,
+        workload: Option<&workload_driver::WorkloadTurn>,
         request: Option<(
             &str,
             &tokio::sync::mpsc::UnboundedSender<NodeToControlFrame>,
@@ -2941,13 +2948,16 @@ impl KaryonNode {
                 .ok_or_else(|| NodeError::NotFound(capsule_id.0.clone()))?;
             if !cap.admission_open
                 || cap.lifecycle == CapsuleLifecycle::Released
-                || workload.is_some_and(|(epoch, _)| cap.epoch != epoch)
+                || workload.is_some_and(|turn| cap.epoch != turn.epoch)
             {
                 return Err(NodeError::AdmissionClosed(capsule_id.0.clone()));
             }
             cap.in_flight_ops += 1;
             self.activity.begin_op(capsule_id, now_ms());
-            (cap.shim.clone(), cap.spec.agent.clone())
+            match workload {
+                Some(turn) => (turn.shim(&cap.shim), turn.agent.clone()),
+                None => (cap.shim.clone(), cap.spec.agent.clone()),
+            }
         };
 
         let delay_ms = self.faults.delay_next_turn_ms.swap(0, Ordering::SeqCst);
@@ -2985,7 +2995,7 @@ impl KaryonNode {
                 .map(|cfg| (cfg.drivers_root, cfg.custom_manifest_dir))
                 .unwrap_or_else(|| (self.runtime_dir.join("drivers"), None));
             let override_args = workload
-                .and_then(|(_, batch_data)| workload_driver::exec_args(&agent, prompt, batch_data));
+                .and_then(|turn| workload_driver::exec_args(&agent, prompt, turn.batch_data));
             if has_detached && let Some((request_id, tx)) = request {
                 tx.send(NodeToControlFrame::TurnRecoverable {
                     request_id: request_id.to_owned(),

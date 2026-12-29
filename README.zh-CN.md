@@ -17,7 +17,8 @@ Karyon 是一个面向 AI Agent 与多智能体工作负载的 Linux 原生持�
   - 嵌入式 `OpenRaft 0.9.26`（本地补丁说明见 [vendor/openraft/KARYON.md](vendor/openraft/KARYON.md)），采用 Group-Commit WAL（`fdatasync`）、确定性 SQLite 状态机、低优先级后台检查点与 Zstd 快照。
   - 全副本网关架构下，Leader 与 Follower 均可承接 HTTP、SSE、WebSocket PTY、端口转发及 `karyon-node` 双平面 mTLS 隧道（独立 `TCP_NODELAY` 控制连接加 `tokio-yamux` 数据连接）。Leader 切主期间存活 Server 上 0 个 Node 隧道断连。
   - 节点间转发与选主窗口断连统一映射为 `HTTP 503` 与 `Retry-After: 1`，不再返回 `HTTP 500`。
-  - 支持同盘限速的在线备份切点导出（`POST /v1/cluster/backup-cutpoint`）、多副本 P2P CAS 工作区快照存储、带防篡改 `protectedTestPaths` 的 Best-of-N `AgentJob` 协调器，以及带 HMAC-SHA256 验签与跨节点接管的 `AgentService`。
+  - 支持同盘限速的在线备份切点导出（`POST /v1/cluster/backup-cutpoint`）、多副本 P2P CAS 工作区快照存储、带防篡改 `protectedTestPaths`、按候选矩阵覆盖（`label`/`driver`/`model`/`args`）、独立 `.karyon-verifier-score.json` 打分及分候选微美元成本归因的 Best-of-N `AgentJob` 协调器，以及带 HMAC-SHA256 验签与跨节点接管的 `AgentService`。
+  - 支持经 Raft 复制的持久化审批事件流（`GET /v1/approvals/events?follow=true`，支持 `Last-Event-ID` 跨副本与切主续传）以及 `CapsuleRecord` 上的 `parentId` 与 `branchLabel` 分支血缘。
   - 内置零外部依赖的多租户网关准入控制，包括按密钥 SHA-256 指纹或命名空间隔离的令牌桶限流（`HTTP 429`，上限 16,384 桶防内存放大）与全局并发上限（`HTTP 503`），豁免 `/v1/health`、`/livez`、`/readyz`、`/metrics` 及 `/internal/v1/` 路由。
 - **Linux 数据平面（`karyon-node`、`karyon-substrate`、`karyon-oci`、`karyon-drivers`）。**
   - `DmThinBackend` 直连 `/dev/mapper/control` `ioctl` 并配合单事务 SQLite WAL FULL 日志与水位保护。配置 `KARYON_THIN_POOL` 时预检不再要求内核加载 `overlay`。
@@ -26,7 +27,7 @@ Karyon 是一个面向 AI Agent 与多智能体工作负载的 Linux 原生持�
   - 独立 `setsid` `karyon internal-shim`（`oom_score_adj = -999`）持有崩溃持久化 `MAP_SHARED` `events.ring` 与常驻容器接管能力，在 `karyon-node` 遭遇 `SIGTERM` 或 `SIGKILL` 热重启时在途回合零中断。
 - **零密钥宿主机治理（`karyon-broker`、`karyon-hub`）。**
   - 上游 LLM 凭据仅存于宿主机加密 Vault，永不注入容器环境。每 Capsule 专属 UDS `Broker` 代理执行来源绑定 Ed25519 令牌校验、SSRF 拦截及本地 `Budget Pool` 有界额度切片。
-  - 宿主机 `Hub` UDS 代理执行细粒度 `Capability Grant` 审批与 Git 推送分支范围强制校验。
+  - 宿主机 `Hub` UDS 代理执行细粒度 `Capability Grant` 审批、同时支持本地裸仓库与远端 HTTPS 上游（`git-remotes.json`，含宿主机 Vault 鉴权、DNS 固定、禁用重定向、SSRF 防护与持久化未知结果对账）的零令牌 Git 推送范围校验，以及上游 HTTPS MCP 工具转发（`mcp-servers.json`，支持按工具 `on_demand`/`approval_required` 策略与节点到控制面审批桥接）。
 - **可观测性与有界实时流。**
   - `karyon server` 与 `karyon node` 均暴露 Prometheus `/metrics`，仓库附带与真实指标逐项对齐的告警规则 [deploy/observability/prometheus-alerts.yml](deploy/observability/prometheus-alerts.yml) 与 Grafana 仪表盘 [deploy/observability/grafana-dashboard.json](deploy/observability/grafana-dashboard.json)。
   - 支持全链路 W3C `traceparent`、SHA-256 哈希链审计日志（`GET /v1/audit`）、有界背压 SSE（`?follow=true`、`Last-Event-ID`、`evictionGap`）、WebSocket PTY（`TIOCSWINSZ`）及双向 TCP `port-forward`。
@@ -120,6 +121,11 @@ karyon cluster member replace --remove-raft-id 2 --add-raft-id 4 --rpc-addr 10.0
 karyon cert rotate --role server --ca-dir /etc/karyon/ca --out-dir /etc/karyon/tls
 karyon node drain --node-id node-01 --api-url https://10.0.1.11:7788
 
+# 审计链独立核验与多租户预算池管理
+karyon audit verify --api-url https://10.0.1.11:7788 --ca-cert /etc/karyon/tls/ca.cert.der
+karyon budget create --pool-id team-core --max-cost-micro-usd 50000000 --namespace core-eng --api-url https://10.0.1.11:7788
+karyon budget get --pool-id team-core --api-url https://10.0.1.11:7788
+
 # 基于可信备份切点离线重建投票节点
 karyon restore-cutpoint \
 	--cutpoint-dir /backup/bcp_<id> \
@@ -131,7 +137,7 @@ karyon restore-cutpoint \
 
 ## 官方四语言高可用 SDK
 
-四语言 SDK 共享跨语言契约夹具 `sdks/fixtures/contract_fixtures.json`。全部客户端支持多 `baseUrls` 首轮零延迟切流、面向选主窗口的默认 5 秒带抖动指数退避（仅针对幂等调用与携带 `Idempotency-Key` 写请求在 `502`、`503`、`504` 或网络中断时重试，严格禁止重放无幂等键写请求及 `409`/`500` 终态错误）、`Last-Event-ID` SSE 断线续传、HMAC-SHA256 `Services` 签名、W3C `traceparent`、遵循 `.gitignore` 的快照打包与 WebSocket PTY。
+四语言 SDK 共享跨语言契约夹具 `sdks/fixtures/contract_fixtures.json`。全部客户端支持多 `baseUrls` 首轮零延迟切流、面向选主窗口的默认 5 秒带抖动指数退避（仅针对幂等调用与携带 `Idempotency-Key` 写请求在 `502`、`503`、`504` 或网络中断时重试，严格禁止重放无幂等键写请求及 `409`/`500` 终态错误）、`ForkMany` 与分支血缘、矩阵 `AgentJob` 提交与打分读取、Capsule 与审批流的 `Last-Event-ID` SSE 断线续传、`Capability Grant` 下发与撤销、`Budget Pool` 管理、分页审计读取、HMAC-SHA256 `Services` 签名、W3C `traceparent`、遵循 `.gitignore` 的快照打包、WebSocket PTY 以及二进制 WebSocket `port-forward`。
 
 | 语言 | 路径 | 运行时与依赖约束 |
 | --- | --- | --- |
@@ -139,6 +145,18 @@ karyon restore-cutpoint \
 | Go | `sdks/go` (`github.com/karyon-sh/karyon-go`) | `CGO_ENABLED=0`，零第三方依赖 |
 | TypeScript | `sdks/typescript` (`@karyon/sdk`) | Node `>= 22`，零运行时依赖 |
 | Python | `sdks/python` (`karyon`) | 同步与异步双客户端（仅依赖 `httpx` 与 `pydantic`） |
+
+## 生产场景参考蓝图
+
+`examples/` 目录提供 5 套可直接运行的薄参考蓝图，每套均附带单元测试与端到端 Linux `smoke.sh` 验证脚本。
+
+| 应用场景 | 蓝图目录 | 核心组合能力 |
+| --- | --- | --- |
+| CVE 与依赖自动修复工厂 | [examples/cve-remediation-factory](examples/cve-remediation-factory/README.md) | `AgentJob` `protectedTestPaths`、零密钥 Hub HTTPS 推送至 `refs/heads/karyon-fix/*`、PR 触发摘要 |
+| 7x24 AIOps 告警值班员 | [examples/aiops-incident-responder](examples/aiops-incident-responder/README.md) | Alertmanager/PagerDuty HMAC 适配器、`AgentService` 去重、上游 MCP 读写分级、签名 ChatOps 审批 SSE 桥接 |
+| 强合规内网多团队平台 | [examples/airgapped-multi-team](examples/airgapped-multi-team/README.md) | 离线镜像导入、三节点 `systemd`、内网 `broker-routes.json`/`git-remotes.json`、多部门 `Budget Pool` 与每日 `karyon audit verify` |
+| 多分支并行探索与预览工作台 | [examples/speculative-branch-workbench](examples/speculative-branch-workbench/README.md) | Node 22 零依赖后端与页面、`ForkMany` 分支树、`port-forward` 实时 HTTP 预览、WebSocket PTY 与归档导出 |
+| 防作弊 Agent 回归评测 CI | [examples/agent-eval-ci](examples/agent-eval-ci/README.md) | Python SDK 矩阵 `AgentJob` 调度、`.karyon-verifier-score.json` 打分、防篡改与通过率门禁及 JSON/CSV/Markdown 报表 |
 
 ## 验收与测试
 
@@ -148,20 +166,22 @@ karyon restore-cutpoint \
 bash scripts/ci_lint.sh
 ```
 
-在原生 Linux 文件系统（`ext4` 或 `xfs`）上以 root 权限执行内核资格验收套件：
+在原生 Linux 文件系统（`ext4` 或 `xfs`）上以 root 权限执行内核资格验收与发布签收编排套件：
 
 ```bash
 sudo bash scripts/qualify/run_chaos_suite.sh
 sudo bash scripts/qualify/run_latency_qualification.sh
 sudo bash scripts/qualify/run_crash_oracle.sh
+sudo bash scripts/qualify/run_release_signoff.sh --profile release --out-dir /var/tmp/karyon-signoff
+python3 scripts/qualify/verify_signoff_bundle.py --verify /var/tmp/karyon-signoff --require-release
 ```
 
 GitHub Actions 流水线配置位于 [.github/workflows/ci.yml](.github/workflows/ci.yml) 与 [.github/workflows/release.yml](.github/workflows/release.yml)。
 
 ### 实测摘要
 
-- **本地 WSL2（`Linux 6.18.58.1`，原生 ext4）。** `bash scripts/ci_lint.sh`、OpenRaft（默认 `192` 项及 `serde,storage-v2` `194` 项）、四套官方 SDK（Rust `13/13`、Go `go vet` 及全套测试、TypeScript `13/13`、Python `51/51`）、三节点全毁灾备重建测试（`production_recovery` 3/3）、60 层超 4,500 字节 OverlayFS `lowerdir+` 挂载恢复测试（`overlay_same_disk` 2/2）以及 release 版双后端 S1 烟雾门禁（OverlayFS 与 `dm-thin` 共 `450` 并发，0 泄漏）全部通过。
-- **跨三可用区 GCP 验收（`us-central1-a/b/f` 共 5 台主机，`Linux 7.0.0-1022-gcp`，`CONFIG_HZ=1000`）。** 已实测通过滚动升级、64 并发中位吞吐 `15,373 req/s`、24 万次恒速写 `p99 5.54ms` 且最大 `15.61ms`（0 次 TCP 重传）、10/10 交替备份 P95 门禁、含 `fanotify` 与 `pidfd` 精确快照发布崩溃在内的全部 6 项故障注入与 `1,447,736` 行三副本逐行一致审计，以及 `C1`、`C2`、`C3`、`HOT`、`S2` 原生硬件门禁。目标硬件签收仍需补跑最终发布包上的全量 30,000 样本双后端 `S1`、单盘 `member-pairs` 对照与完整 72 小时长稳。
+- **本地 WSL2（`Linux 6.18.58.1`，原生 ext4）。** `bash scripts/ci_lint.sh`、OpenRaft（默认 `192` 项及 `serde,storage-v2` `194` 项）、四套官方 SDK（Rust `19/19`、Go `32/32` 含 `go vet`、TypeScript `31/31`、Python `92/92` 含 `-W error`）、三节点灾备重建测试（`production_recovery` 3/3）、60 层超 4,500 字节 OverlayFS `lowerdir+` 挂载恢复测试（`overlay_same_disk` 2/2）、Hub 远端 HTTPS Git 代理（100 KiB 推送中位开销 `5.81 ms`）、Hub 上游 MCP 转发（`p95` 代理开销 `0.591 ms`）与三节点切主审批 SSE（批准生效 `p95=6.185 ms`）、8 候选矩阵 `AgentJob` 打分（中位开销 `-2.31%`）、10,000 条审计离线核验（中位 `16.15 ms`）、发布签收冒烟（`member-pairs` 退化 `0.70%`、OverlayFS 与 `dm-thin` 共 `450` 并发）以及全部 5 套生产蓝图 `smoke.sh` 均已通过且零泄漏。
+- **跨三可用区 GCP 验收（`us-central1-a/b/f` 共 5 台主机，`Linux 7.0.0-1022-gcp`，`CONFIG_HZ=1000`）。** 已实测通过滚动升级、64 并发中位吞吐 `15,373 req/s`、24 万次恒速写 `p99 5.54ms` 且最大 `15.61ms`（0 次 TCP 重传）、10/10 交替备份 P95 门禁、含 `fanotify` 与 `pidfd` 精确快照发布崩溃在内的全部 6 项故障注入与 `1,447,736` 行三副本逐行一致审计，以及 `C1`、`C2`、`C3`、`HOT`、`S2` 原生硬件门禁。目标硬件签收仍需通过 `scripts/qualify/run_release_signoff.sh --profile release` 补跑最终发布包上的全量 30,000 样本双后端 `S1`、单盘 10 对 `member-pairs` 对照与完整 72 小时长稳。
 
 ## 仓库结构
 
@@ -176,8 +196,9 @@ GitHub Actions 流水线配置位于 [.github/workflows/ci.yml](.github/workflow
 - `crates/karyon-cli`：`karyon` 单一二进制入口、`ratatui` TUI、证书与灾备命令及资格验收测试套件。
 - `vendor/openraft`：本地 `OpenRaft 0.9.26` 补丁，详见 [vendor/openraft/KARYON.md](vendor/openraft/KARYON.md)。
 - `sdks/{rust,go,typescript,python}`：官方高可用 SDK 与共享跨语言契约夹具。
+- `examples/`：5 套可直接运行的生产场景蓝图（CVE 自动修复、AIOps 告警值班、内网合规多团队平台、多分支探索预览工作台与 Agent 回归评测 CI）。
 - `deploy/systemd` 与 `deploy/observability`：生产 `systemd` 单元、Prometheus 告警规则与 Grafana 仪表盘模板。
-- `scripts/` 与 `.github/workflows/`：静态检查、资格验收、可移植 Linux 构建脚本及 CI/Release 流水线。
+- `scripts/` 与 `.github/workflows/`：静态检查、资格验收、发布签收编排、可移植 Linux 构建脚本及 CI/Release 流水线。
 
 ## 开源协议
 

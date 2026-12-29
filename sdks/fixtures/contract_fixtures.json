@@ -292,5 +292,322 @@
     "CapsuleRecord",
     "ForkOutcome",
     "ForkManyOutcome"
-  ]
+  ],
+  "scenarioParity": {
+    "forkMany": {
+      "method": "POST",
+      "path": "/v1/capsules/cap_parent_1/fork-many",
+      "idempotencyKey": "fork-many-1",
+      "requestBody": {
+        "parentId": "cap_parent_1",
+        "count": 2,
+        "timeoutMs": 5000,
+        "label": "exp"
+      },
+      "responseBody": {
+        "forkKey": {
+          "namespace": "team-sdk",
+          "requestId": "fork-many-1"
+        },
+        "parentId": "cap_parent_1",
+        "sealedGenerationId": "sealed_1",
+        "budgetPoolId": "pool_shared_1",
+        "children": [
+          {
+            "forkKey": {
+              "namespace": "team-sdk",
+              "requestId": "fork-many-1#0"
+            },
+            "status": "COMMITTED",
+            "parentId": "cap_parent_1",
+            "childId": "cap_child_1",
+            "budgetPoolId": "pool_shared_1",
+            "decisionSeq": 42,
+            "childLifecycle": "ready",
+            "parentLifecycle": "ready",
+            "ready": true,
+            "errorReason": null,
+            "nodeTimingsUs": null
+          },
+          {
+            "forkKey": {
+              "namespace": "team-sdk",
+              "requestId": "fork-many-1#1"
+            },
+            "status": "COMMITTED",
+            "parentId": "cap_parent_1",
+            "childId": "cap_child_2",
+            "budgetPoolId": "pool_shared_1",
+            "decisionSeq": 42,
+            "childLifecycle": "ready",
+            "parentLifecycle": "ready",
+            "ready": true,
+            "errorReason": null,
+            "nodeTimingsUs": null
+          }
+        ]
+      },
+      "listPath": "/v1/capsules",
+      "capsuleRecords": [
+        {
+          "capsuleId": "cap_child_1",
+          "namespace": "team-sdk",
+          "nodeId": "node-east-1",
+          "parentId": "cap_parent_1",
+          "branchLabel": "exp-0",
+          "familyBaselineId": "family_1",
+          "generation": 2,
+          "currentGenerationId": "generation_1",
+          "epoch": 1,
+          "budgetPoolId": "pool_shared_1",
+          "lifecycle": "ready",
+          "createdAtMs": 1700000000000,
+          "updatedAtMs": 1700000000000
+        },
+        {
+          "capsuleId": "cap_child_2",
+          "namespace": "team-sdk",
+          "nodeId": "node-east-1",
+          "parentId": "cap_parent_1",
+          "branchLabel": "exp-1",
+          "familyBaselineId": "family_1",
+          "generation": 2,
+          "currentGenerationId": "generation_2",
+          "epoch": 1,
+          "budgetPoolId": "pool_shared_1",
+          "lifecycle": "ready",
+          "createdAtMs": 1700000000000,
+          "updatedAtMs": 1700000000000
+        }
+      ]
+    },
+    "approvalEvents": {
+      "method": "GET",
+      "path": "/v1/approvals/events?follow=true",
+      "afterSeq": 0,
+      "rawStream": "id: 1\nevent: approvalParked\ndata: {\"seq\":1,\"approvalId\":\"approval_1\",\"capsuleId\":\"cap_child_1\",\"namespace\":\"team-sdk\",\"capabilityId\":\"mcp:ops.ack\",\"kind\":\"approvalParked\",\"status\":\"PENDING\",\"detail\":{\"jobId\":null},\"timestampMs\":1700000000001}\n\nid: 2\nevent: approvalApproved\ndata: {\"seq\":2,\"approvalId\":\"approval_1\",\"capsuleId\":\"cap_child_1\",\"namespace\":\"team-sdk\",\"capabilityId\":\"mcp:ops.ack\",\"kind\":\"approvalApproved\",\"status\":\"APPROVED\",\"detail\":{\"grantId\":\"grant_approved\"},\"timestampMs\":1700000000002}\n\n",
+      "deny": {
+        "method": "POST",
+        "path": "/v1/approvals/approval_2/deny",
+        "responseBody": {
+          "approvalId": "approval_2",
+          "capsuleId": "cap_child_1",
+          "namespace": "team-sdk",
+          "capabilityId": "mcp:ops.ack",
+          "scope": {
+            "kind": "generic",
+            "resource": "ops",
+            "actions": ["ack"]
+          },
+          "status": "DENIED",
+          "createdAtMs": 1700000000003
+        }
+      }
+    },
+    "grants": {
+      "method": "POST",
+      "path": "/v1/capsules/cap_child_1/grants",
+      "requestBody": {
+        "grantId": "grant_1",
+        "capsuleId": "cap_child_1",
+        "namespace": "team-sdk",
+        "capabilityId": "mcp:ops.ack",
+        "scope": {
+          "kind": "generic",
+          "resource": "ops",
+          "actions": ["ack"]
+        },
+        "epoch": 1,
+        "createdAtMs": 1700000000011,
+        "expiresAtMs": null,
+        "revoked": false
+      },
+      "responseStatus": 201,
+      "responseBody": null,
+      "revoke": {
+        "method": "POST",
+        "path": "/v1/capsules/cap_child_1/grants/grant_1/revoke",
+        "responseStatus": 204,
+        "responseBody": null
+      }
+    },
+    "budgetPools": {
+      "method": "POST",
+      "path": "/v1/budget-pools",
+      "requestBody": {
+        "poolId": "pool_shared_1",
+        "namespace": "team-sdk",
+        "maxCostMicroUsd": 1000000,
+        "pricingVersion": "2026-11-v1"
+      },
+      "responseBody": {
+        "poolId": "pool_shared_1",
+        "namespace": "team-sdk",
+        "maxCostMicroUsd": 1000000,
+        "pricingVersion": "2026-11-v1",
+        "spentMicroUsd": 0,
+        "heldMicroUsd": 0
+      },
+      "get": {
+        "method": "GET",
+        "path": "/v1/budget-pools/pool_shared_1",
+        "responseBody": {
+          "poolId": "pool_shared_1",
+          "namespace": "team-sdk",
+          "maxCostMicroUsd": 1000000,
+          "pricingVersion": "2026-11-v1",
+          "spentMicroUsd": 0,
+          "heldMicroUsd": 0,
+          "availableMicroUsd": 1000000,
+          "pendingUnknownMicroUsd": 0,
+          "pendingUnknownSpends": [],
+          "activeSlices": []
+        }
+      }
+    },
+    "audit": {
+      "method": "GET",
+      "path": "/v1/audit?after_seq=0&limit=200",
+      "responseBody": {
+        "events": [
+          {
+            "seq": 1,
+            "timestampMs": 1700000000011,
+            "namespace": "team-sdk",
+            "capsuleId": "cap_child_1",
+            "actor": "control",
+            "kind": "grantIssued",
+            "subjectFingerprint": "grant_1",
+            "detail": {
+              "capabilityId": "mcp:ops.ack",
+              "grantId": "grant_1"
+            },
+            "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "entryHash": "3e13b46ce18ff47d610d98b7d33a21baaef4c585d0e51fbfa98778a96e039def"
+          },
+          {
+            "seq": 2,
+            "timestampMs": 1700000000012,
+            "namespace": "team-sdk",
+            "capsuleId": "cap_child_1",
+            "actor": "control",
+            "kind": "grantRevoked",
+            "subjectFingerprint": "grant_1",
+            "detail": {
+              "grantId": "grant_1"
+            },
+            "prevHash": "3e13b46ce18ff47d610d98b7d33a21baaef4c585d0e51fbfa98778a96e039def",
+            "entryHash": "0cadeb0a18666e6d1b3157595c0c49d3548f860f5c76fde340d73bb90553d90a"
+          }
+        ],
+        "checkpoint": null,
+        "chainValid": true,
+        "headHash": "0cadeb0a18666e6d1b3157595c0c49d3548f860f5c76fde340d73bb90553d90a",
+        "chainError": null
+      }
+    },
+    "matrixJob": {
+      "method": "POST",
+      "path": "/v1/jobs",
+      "idempotencyKey": "matrix-1",
+      "requestBody": {
+        "name": "best-of-2-matrix",
+        "spec": {
+          "verifyCommand": ["/bin/sh", "tests/check.sh"],
+          "protectedTestPaths": ["tests"]
+        },
+        "candidateCount": 2,
+        "sharedBudgetMicroUsd": 1000000,
+        "parentCapsuleId": null,
+        "baselineWorkspaceDir": null,
+        "template": null,
+        "baselineFiles": {
+          "tests/check.sh": "#!/bin/sh\ntest -f answer.txt\n"
+        },
+        "candidateTurns": [
+          {
+            "prompt": "Fix the failing test",
+            "label": "fast",
+            "driver": "mock",
+            "model": "model-a",
+            "args": ["--strategy", "minimal"]
+          },
+          {
+            "prompt": "Fix the failing test",
+            "label": "thorough",
+            "driver": "mock",
+            "model": "model-b",
+            "args": ["--strategy", "full"]
+          }
+        ]
+      },
+      "responseBody": {
+        "jobId": "job_matrix_1",
+        "namespace": "team-sdk",
+        "revision": 8,
+        "name": "best-of-2-matrix",
+        "status": "ARCHIVING",
+        "budgetPoolId": "pool_matrix_1",
+        "spec": {
+          "verifyCommand": ["/bin/sh", "tests/check.sh"],
+          "protectedTestPaths": ["tests"]
+        },
+        "candidateCount": 2,
+        "candidateCapsuleIds": ["cap_child_1", "cap_child_2"],
+        "verifications": [
+          {
+            "candidateIndex": 0,
+            "candidateCapsuleId": "cap_child_1",
+            "verifierCapsuleId": "cap_verifier_1",
+            "exitCode": 0,
+            "passed": true,
+            "stdout": "ok\n",
+            "stderr": "",
+            "tamperAttempts": [],
+            "mountedRoVerified": true,
+            "label": "fast",
+            "score": 0.85,
+            "metrics": {
+              "coverage": 0.89
+            },
+            "spentMicroUsd": 2000
+          },
+          {
+            "candidateIndex": 1,
+            "candidateCapsuleId": "cap_child_2",
+            "verifierCapsuleId": "cap_verifier_2",
+            "exitCode": 0,
+            "passed": true,
+            "stdout": "ok\n",
+            "stderr": "",
+            "tamperAttempts": [],
+            "mountedRoVerified": true,
+            "label": "thorough",
+            "score": 0.95,
+            "metrics": {
+              "coverage": 0.96
+            },
+            "spentMicroUsd": 3750
+          }
+        ],
+        "winningCandidateIndex": 1,
+        "winnerArchive": null,
+        "winnerFiles": {},
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000000050,
+        "execution": {
+          "parentCapsuleId": "cap_parent_1",
+          "nodeId": "node-east-1",
+          "verifierCapsuleIds": ["cap_verifier_1", "cap_verifier_2"]
+        }
+      }
+    },
+    "portForward": {
+      "method": "GET",
+      "path": "/v1/capsules/cap_child_1/port-forward?port=8080",
+      "upgrade": "websocket",
+      "frameType": "binary",
+      "payloadBytes": [0, 255, 1, 127, 13, 10]
+    }
+  }
 }

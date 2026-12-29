@@ -41,6 +41,12 @@ pub enum JobNodeOperation {
     RunCandidateTurn {
         index: usize,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args: Option<Vec<String>>,
     },
     PinBaseline {
         protected_test_paths: Vec<String>,

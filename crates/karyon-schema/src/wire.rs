@@ -559,6 +559,10 @@ pub enum NodeToControlFrame {
     GcCompleted {
         evidence: GcCompletionEvidence,
     },
+    /// Replay the original Hub request ID when the tunnel reconnects.
+    ParkApproval {
+        approval: Box<crate::ApprovalRequest>,
+    },
     GrantAck {
         request_id: String,
         ok: bool,

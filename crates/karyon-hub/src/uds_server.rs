@@ -1,10 +1,8 @@
 use crate::git_proxy::{GitSmartHttpGuard, now_ms};
 use crate::grants::GrantManager;
-#[cfg(unix)]
-use crate::mcp_bridge::handle_mcp_jsonrpc;
 use crate::mcp_bridge::{
     ActivateCapabilityRequest, CapabilityLayerMounter, McpCapsuleContext, McpJsonRpcRequest,
-    activate_capability, handle_mcp_jsonrpc_http,
+    activate_capability_with_sink, dispatch_mcp,
 };
 use crate::{BoundHubOrigin, HubError, HubGrantProbeResponse};
 use karyon_schema::{CapsuleId, OperationId};
@@ -159,7 +157,8 @@ pub async fn dispatch_local_http(
                 );
             }
         };
-        let (status, resp) = activate_capability(&ctx, &parsed);
+        let sink = origin.upstream_mcp.approval_sink();
+        let (status, resp) = activate_capability_with_sink(&ctx, &parsed, sink.as_deref());
         return LocalHttpResponse::json(
             status,
             &serde_json::to_value(resp).unwrap_or(serde_json::Value::Null),
@@ -180,21 +179,45 @@ pub async fn dispatch_local_http(
                 );
             }
         };
-        let (status, rpc_resp) = handle_mcp_jsonrpc_http(&ctx, rpc_req);
-        return LocalHttpResponse::json(
-            status,
-            &serde_json::to_value(rpc_resp).unwrap_or(serde_json::Value::Null),
-        );
+        let (status, rpc_resp) = dispatch_mcp(&ctx, &origin.upstream_mcp, origins, rpc_req).await;
+        return LocalHttpResponse::json(status, &rpc_resp);
     }
 
-    // Git Smart-HTTP proxy routes: `/v1/git/<repo>/info/refs` & `/v1/git/<repo>/git-receive-pack`
-    if let Some(rest) = req.path.strip_prefix("/v1/git/") {
-        let Some(guard) = git_guard else {
+    if req.path.starts_with("/v1/git/") {
+        let Some(guard) = git_guard.cloned() else {
             return LocalHttpResponse::json(
                 503,
                 &serde_json::json!({ "error": "git smart-http guard not configured on hub" }),
             );
         };
+        // Git subprocesses, SQLite and upstream HTTPS all use the synchronous guard.
+        let grants = Arc::clone(grants);
+        return tokio::task::spawn_blocking(move || {
+            dispatch_git_http(&origin, &grants, &guard, &req)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            LocalHttpResponse::json(500, &serde_json::json!({ "error": "Git dispatch failed" }))
+        });
+    }
+    unknown_endpoint(&req)
+}
+
+fn dispatch_git_http(
+    origin: &BoundHubOrigin,
+    grants: &GrantManager,
+    guard: &GitSmartHttpGuard,
+    req: &LocalHttpRequest,
+) -> LocalHttpResponse {
+    // The node may have closed admission while this request was queued.
+    if !origin.allows_admission() {
+        return LocalHttpResponse::json(
+            503,
+            &serde_json::json!({ "error": "hub admission closed" }),
+        );
+    }
+    let now = now_ms();
+    if let Some(rest) = req.path.strip_prefix("/v1/git/") {
         if req.method == "GET"
             && let Some(repo) = rest.strip_suffix("/info/refs")
         {
@@ -213,7 +236,7 @@ pub async fn dispatch_local_http(
                     }),
                 );
             }
-            return match guard.advertise_receive_pack_refs(repo) {
+            return match guard.advertise_receive_pack_refs_for_namespace(&origin.namespace, repo) {
                 Ok(bytes) => LocalHttpResponse {
                     status: 200,
                     content_type: "application/x-git-receive-pack-advertisement".to_owned(),
@@ -222,10 +245,9 @@ pub async fn dispatch_local_http(
                 Err(HubError::NotFound(m)) => {
                     LocalHttpResponse::json(404, &serde_json::json!({ "error": m }))
                 }
-                Err(e) => LocalHttpResponse::json(
-                    500,
-                    &serde_json::json!({ "error": e.to_string() }),
-                ),
+                Err(e) => {
+                    LocalHttpResponse::json(500, &serde_json::json!({ "error": e.to_string() }))
+                }
             };
         }
         if req.method == "POST"
@@ -283,14 +305,17 @@ pub async fn dispatch_local_http(
                         "detail": detail,
                     }),
                 ),
-                Err(e) => LocalHttpResponse::json(
-                    400,
-                    &serde_json::json!({ "error": e.to_string() }),
-                ),
+                Err(e) => {
+                    LocalHttpResponse::json(400, &serde_json::json!({ "error": e.to_string() }))
+                }
             };
         }
     }
 
+    unknown_endpoint(req)
+}
+
+fn unknown_endpoint(req: &LocalHttpRequest) -> LocalHttpResponse {
     LocalHttpResponse::json(
         404,
         &serde_json::json!({ "error": format!("unknown hub endpoint {} {}", req.method, req.path) }),
@@ -571,7 +596,9 @@ pub async fn handle_uds_connection_with_limits(
     // 2. Direct line-delimited MCP JSON-RPC 2.0 over UDS
     if trimmed.starts_with('{') {
         let now = now_ms();
-        let reply = match origins.read().await.get(&bound_id).cloned() {
+        // Release the origins lock before awaiting upstream I/O.
+        let origin = origins.read().await.get(&bound_id).cloned();
+        let reply = match origin {
             None => serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": null,
@@ -593,8 +620,9 @@ pub async fn handle_uds_connection_with_limits(
                         mounter: &mounter,
                         now_ms: now,
                     };
-                    serde_json::to_value(handle_mcp_jsonrpc(&ctx, rpc_req))
-                        .unwrap_or(serde_json::Value::Null)
+                    dispatch_mcp(&ctx, &o.upstream_mcp, &origins, rpc_req)
+                        .await
+                        .1
                 }
                 Err(e) => serde_json::json!({
                     "jsonrpc": "2.0",

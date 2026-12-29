@@ -56,11 +56,12 @@ type recoveryFixtures struct {
 }
 
 type contractFixtures struct {
-	RecoveryAndSnapshots     recoveryFixtures    `json:"recoveryAndSnapshots"`
-	OpenAPIRequiredEndpoints map[string][]string `json:"openapiRequiredEndpoints"`
-	OpenAPIRequiredSchemas   []string            `json:"openapiRequiredSchemas"`
-	Version         string `json:"version"`
-	NamespaceReplay struct {
+	ScenarioParity           scenarioParityFixture `json:"scenarioParity"`
+	RecoveryAndSnapshots     recoveryFixtures      `json:"recoveryAndSnapshots"`
+	OpenAPIRequiredEndpoints map[string][]string   `json:"openapiRequiredEndpoints"`
+	OpenAPIRequiredSchemas   []string              `json:"openapiRequiredSchemas"`
+	Version                  string                `json:"version"`
+	NamespaceReplay          struct {
 		Namespace      string                   `json:"namespace"`
 		IdempotencyKey string                   `json:"idempotencyKey"`
 		ParentID       string                   `json:"parentId"`
@@ -1056,16 +1057,16 @@ func TestRecoveryFailoverStreamingSha256AndCustomCATLS(t *testing.T) {
 		switch key {
 		case "GET /v1/nodes/node%2Feast-1/recovery":
 			response = fx.NodeRecovery
-		case "POST /v1/nodes/"+fx.NodeID+"/disk-loss":
+		case "POST /v1/nodes/" + fx.NodeID + "/disk-loss":
 			expectedBody, response = fx.DiskLossDeclaration, fx.DiskLossReceipt
-		case "GET /v1/capsules/"+fx.CapsuleID+"/recovery":
+		case "GET /v1/capsules/" + fx.CapsuleID + "/recovery":
 			response = fx.CapsuleRecovery
-		case "POST /v1/capsules/"+fx.CapsuleID+"/snapshots":
+		case "POST /v1/capsules/" + fx.CapsuleID + "/snapshots":
 			response = fx.SnapshotUploadResponse
-		case "POST /v1/jobs/"+fx.RetryJobID+"/retry":
+		case "POST /v1/jobs/" + fx.RetryJobID + "/retry":
 			expectedBody, _ = json.Marshal(map[string]string{"parentCapsuleId": fx.ReplacementParentID})
 			response = fx.RetryJobResponse
-		case "GET /v1/snapshots/"+snapshot.SnapshotID, "GET /v1/jobs/"+fx.RetryJobID+"/archive/snapshot":
+		case "GET /v1/snapshots/" + snapshot.SnapshotID, "GET /v1/jobs/" + fx.RetryJobID + "/archive/snapshot":
 			w.Header().Set(fx.SnapshotChecksumHeader, strings.ToUpper(snapshot.Sha256))
 			fmt.Fprint(w, fx.SampleSnapshotUTF8)
 			return
@@ -1091,7 +1092,7 @@ func TestRecoveryFailoverStreamingSha256AndCustomCATLS(t *testing.T) {
 			}
 			fmt.Fprint(w, "corrupted")
 			return
-		case "GET /v1/capsules/"+fx.CapsuleID+"/pty":
+		case "GET /v1/capsules/" + fx.CapsuleID + "/pty":
 			serveRecoveryPty(t, w, r)
 			return
 		default:
@@ -1174,8 +1175,12 @@ func TestRecoveryFailoverStreamingSha256AndCustomCATLS(t *testing.T) {
 		}
 	}
 	for _, download := range []func(string) (string, int64, error){
-		func(p string) (string, int64, error) { return client().DownloadSnapshotToFile(ctx, snapshot.SnapshotID, p) },
-		func(p string) (string, int64, error) { return client().DownloadJobSnapshotToFile(ctx, fx.RetryJobID, p) },
+		func(p string) (string, int64, error) {
+			return client().DownloadSnapshotToFile(ctx, snapshot.SnapshotID, p)
+		},
+		func(p string) (string, int64, error) {
+			return client().DownloadJobSnapshotToFile(ctx, fx.RetryJobID, p)
+		},
 	} {
 		path := filepath.Join(t.TempDir(), "archive")
 		hash, n, err := download(path)

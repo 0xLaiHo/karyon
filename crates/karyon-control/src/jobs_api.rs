@@ -1,7 +1,9 @@
 use crate::ControlError;
 pub use crate::job_store::JobExecution;
 use crate::reconciler::{CandidateVerification, WinnerArchive};
-use karyon_schema::{AgentJobSpec, ApprovalRequest, BudgetPoolId, CapsuleId, Epoch, Namespace};
+use karyon_schema::{
+    AgentJobSpec, ApprovalEvent, ApprovalRequest, BudgetPoolId, CapsuleId, Epoch, Namespace,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -132,6 +134,14 @@ impl ControlWorkloadStore {
 
     pub fn read_job_events(&self, id: &str, after: u64) -> Result<Vec<JobEvent>, ControlError> {
         self.engine.job_events(id, after)
+    }
+
+    pub fn read_approval_events(
+        &self,
+        ns: &Namespace,
+        after_seq: u64,
+    ) -> Result<Vec<ApprovalEvent>, ControlError> {
+        self.engine.read_approval_events(ns, after_seq)
     }
 
     pub fn get_job_archive(

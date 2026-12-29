@@ -1,5 +1,10 @@
-use super::{CertCmd, CertRole, CertRotation, CertSans, ClusterApiArgs, ClusterMemberCmd};
+use super::{
+    AuditCmd, BudgetCmd, CertCmd, CertRole, CertRotation, CertSans, ClusterApiArgs, ClusterMemberCmd,
+};
 use karyon_broker::Vault;
+use karyon_control::audit::{
+    AuditChainCheckpoint, GENESIS_AUDIT_HASH, verify_audit_chain_from_checkpoint,
+};
 use karyon_control::mtls::{
     CertIssueReport, extract_dns_and_ip_sans_from_cert_der, init_ca_in_dir, issue_node_cert_in_dir,
     issue_raft_peer_cert_in_dir, issue_server_cert_in_dir, rotate_ca_in_dir,
@@ -8,7 +13,10 @@ use karyon_control::raft::{ClusterMemberRole, ClusterMembersStatus};
 use karyon_control::{ApiKeyAuth, StateEngine};
 use karyon_drivers::DriverManager;
 use karyon_oci::{CasImageStore, HttpRegistryFetcher, ImageStore};
-use karyon_schema::{CapsuleSpec, Namespace, NodeId, SystemClock};
+use karyon_schema::{
+    BudgetPoolId, BudgetPoolSpec, CapsuleSpec, GovernanceAuditEvent, Namespace, NodeId, PricingCatalog,
+    SystemClock,
+};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -736,6 +744,161 @@ async fn send_control_request(
         return Err(format!("Control API error ({status}): {message}").into());
     }
     Ok(response)
+}
+
+#[derive(serde::Deserialize)]
+struct AuditExport {
+    events: Vec<GovernanceAuditEvent>,
+    checkpoint: Option<AuditChainCheckpoint>,
+}
+
+impl AuditExport {
+    fn from_file(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let bytes = std::fs::read(path)?;
+        if bytes.trim_ascii_start().starts_with(b"[") {
+            Ok(Self {
+                events: serde_json::from_slice(&bytes)?,
+                checkpoint: None,
+            })
+        } else {
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+    }
+
+    async fn fetch(api: ClusterApiArgs) -> Result<Self, Box<dyn std::error::Error>> {
+        let client = build_api_client(api.ca_cert.as_deref())?;
+        let url = format!("{}/v1/audit", api.api_url.trim_end_matches('/'));
+        let mut cursor = 0;
+        let mut events = Vec::new();
+        let mut checkpoint = None;
+        loop {
+            let request = client.get(format!("{url}?after_seq={cursor}&limit=1000&verify=false"));
+            let page: Self = send_control_request(request, api.api_key.as_deref())
+                .await?
+                .json()
+                .await?;
+            if cursor == 0 {
+                checkpoint = page.checkpoint;
+            } else if page.checkpoint != checkpoint {
+                return Err(
+                    "audit checkpoint changed during pagination, retry verification".into(),
+                );
+            }
+            let Some(last) = page.events.last() else {
+                break;
+            };
+            if last.seq <= cursor {
+                return Err("audit pagination did not advance".into());
+            }
+            cursor = last.seq;
+            events.extend(page.events);
+        }
+        Ok(Self { events, checkpoint })
+    }
+
+    fn verify(&self) -> Result<&str, String> {
+        // Reject an overflowing successor before passing untrusted sequence numbers to Control.
+        if self.events.windows(2).any(|pair| pair[0].seq == u64::MAX) {
+            return Err("audit sequence overflow".into());
+        }
+        verify_audit_chain_from_checkpoint(&self.events, self.checkpoint.as_ref())?;
+        Ok(self
+            .events
+            .last()
+            .map(|event| event.entry_hash.as_str())
+            .or_else(|| {
+                self.checkpoint
+                    .as_ref()
+                    .map(|cp| cp.checkpoint_hash.as_str())
+            })
+            .unwrap_or(GENESIS_AUDIT_HASH))
+    }
+}
+
+pub(super) async fn cmd_audit(action: AuditCmd) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        AuditCmd::List {
+            limit,
+            after_seq,
+            json,
+            api,
+        } => {
+            let mut request = build_api_client(api.ca_cert.as_deref())?
+                .get(format!("{}/v1/audit", api.api_url.trim_end_matches('/')))
+                .query(&[("limit", limit)]);
+            if let Some(seq) = after_seq {
+                request = request.query(&[("after_seq", seq)]);
+            }
+            let page: serde_json::Value = send_control_request(request, api.api_key.as_deref())
+                .await?
+                .json()
+                .await?;
+            if json {
+                println!("{page}");
+            } else {
+                println!("{page:#}");
+            }
+        }
+        AuditCmd::Verify { file, api } => {
+            let export = match file {
+                Some(path) => AuditExport::from_file(&path)?,
+                None => AuditExport::fetch(api).await?,
+            };
+            let head = export.verify()?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "VERIFIED", "eventCount": export.events.len(), "headHash": head
+                })
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn cmd_budget(action: BudgetCmd) -> Result<(), Box<dyn std::error::Error>> {
+    let api = match &action {
+        BudgetCmd::Create { api, .. } | BudgetCmd::Get { api, .. } => api,
+    };
+    let client = build_api_client(api.ca_cert.as_deref())?;
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/v1/budget-pools",
+        api.api_url.trim_end_matches('/')
+    ))?;
+    let request = match &action {
+        BudgetCmd::Create {
+            pool_id,
+            max_cost_micro_usd,
+            pricing_version,
+            namespace,
+            ..
+        } => {
+            let spec = BudgetPoolSpec {
+                pool_id: BudgetPoolId::new(pool_id),
+                namespace: Namespace::new(namespace),
+                max_cost_micro_usd: *max_cost_micro_usd,
+                pricing_version: pricing_version
+                    .clone()
+                    .unwrap_or_else(|| PricingCatalog::default_catalog().version),
+            };
+            client
+                .post(url)
+                .header("X-Karyon-Namespace", namespace)
+                .json(&spec)
+        }
+        BudgetCmd::Get { pool_id, .. } => {
+            url.path_segments_mut()
+                .map_err(|_| "invalid API URL")?
+                .push(pool_id);
+            client.get(url)
+        }
+    };
+    let result: serde_json::Value = send_control_request(request, api.api_key.as_deref())
+        .await?
+        .json()
+        .await?;
+    println!("{result:#}");
+    Ok(())
 }
 
 struct ClusterMemberApi {

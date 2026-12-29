@@ -212,6 +212,10 @@ func (c *Client) doRawWithFailover(ctx context.Context, method, path string, hea
 			return nil, err
 		}
 		for k, v := range headers {
+			// net/http considers even an empty key replayable on a reused connection.
+			if strings.EqualFold(k, "Idempotency-Key") && strings.TrimSpace(v) == "" {
+				continue
+			}
 			req.Header.Set(k, v)
 		}
 		return req, nil
@@ -259,6 +263,30 @@ func (c *Client) sendReplayable(req *http.Request, deadline time.Time, retry boo
 }
 
 func (c *Client) sendWithFailover(ctx context.Context, retryable bool, build func(string) (*http.Request, error)) (*http.Response, error) {
+	if retryable {
+		return c.withSeedRetries(ctx, build, c.sendReplayable)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	req, err := build(c.ActiveBaseURL())
+	if err != nil {
+		return nil, err
+	}
+	// A default http.Client follows 307/308 by sending the POST again.
+	// Keep caller-supplied redirect policies, but never replay by default.
+	if req.Method == http.MethodPost && c.HTTPClient.CheckRedirect == nil {
+		once := *c.HTTPClient
+		once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		return once.Do(req)
+	}
+	return c.HTTPClient.Do(req)
+}
+
+// withSeedRetries shares one election window across all seeds for a replayable
+// request or WebSocket handshake. Build errors are permanent. A sender must
+// release transient responses before retry and only return 101 after validation.
+func (c *Client) withSeedRetries(ctx context.Context, build func(string) (*http.Request, error), send func(*http.Request, time.Time, bool) (*http.Response, error)) (*http.Response, error) {
 	if invalid, ok := c.HTTPClient.Transport.(clusterCAError); ok {
 		return nil, invalid.err
 	}
@@ -288,10 +316,7 @@ func (c *Client) sendWithFailover(ctx context.Context, retryable bool, build fun
 		if err != nil {
 			return nil, err
 		}
-		if !retryable {
-			return c.HTTPClient.Do(req)
-		}
-		resp, err := c.sendReplayable(req, deadline, off > 0)
+		resp, err := send(req, deadline, off > 0)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -299,12 +324,12 @@ func (c *Client) sendWithFailover(ctx context.Context, retryable bool, build fun
 			if off > 0 && time.Until(deadline) <= 0 {
 				return lastResp, lastErr
 			}
-			// A response alongside an error means a rejected redirect.
+			// A rejected redirect or invalid upgrade is a permanent failure.
 			if resp != nil || errors.Is(err, context.Canceled) {
 				return nil, err
 			}
 		} else if !isRetryableStatus(resp.StatusCode) {
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if resp.StatusCode == http.StatusSwitchingProtocols || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
 				c.setActiveSeed(idx)
 			}
 			return resp, nil
@@ -732,9 +757,73 @@ func (c *Client) ApproveScoped(ctx context.Context, approvalID string, scopeOver
 	return &resp.Grant, nil
 }
 
+// DenyApproval denies a parked request and returns its resulting state.
+func (c *Client) DenyApproval(ctx context.Context, approvalID string) (*ApprovalRequest, error) {
+	var out ApprovalRequest
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/approvals/"+url.PathEscape(approvalID)+"/deny", nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ErrBudgetPoolOutcomeUnknown means creation could not be confirmed by pool ID.
+var ErrBudgetPoolOutcomeUnknown = errors.New("budget pool creation outcome unknown")
+
+// CreateBudgetPool posts once. If the acknowledgement is lost, only a read
+// matching the original pool identity and creation parameters confirms success.
+func (c *Client) CreateBudgetPool(ctx context.Context, spec BudgetPoolSpec) (*BudgetPoolState, error) {
+	pool := new(BudgetPoolState)
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/budget-pools", nil, spec, pool); err != nil {
+		var apiErr *APIError
+		if ctx.Err() != nil || (errors.As(err, &apiErr) && apiErr.StatusCode < 500) {
+			return nil, err
+		}
+		var readErr error
+		pool, readErr = c.GetBudgetPool(ctx, spec.PoolID)
+		if readErr != nil {
+			return nil, fmt.Errorf("%w for %q after %w (lookup: %v)", ErrBudgetPoolOutcomeUnknown, spec.PoolID, err, readErr)
+		}
+	}
+	namespace := c.Namespace
+	if namespace == "" {
+		namespace = spec.Namespace
+	}
+	if pool.PoolID != spec.PoolID || pool.Namespace != namespace {
+		return nil, fmt.Errorf("%w for %q", ErrBudgetPoolOutcomeUnknown, spec.PoolID)
+	}
+	if pool.MaxCostMicroUsd != spec.MaxCostMicroUsd || pool.PricingVersion != spec.PricingVersion {
+		return nil, &APIError{StatusCode: http.StatusConflict, Message: "poolId already bound to different creation parameters"}
+	}
+	return pool, nil
+}
+
 func (c *Client) GetBudgetPool(ctx context.Context, poolID string) (*BudgetPoolState, error) {
+	if strings.TrimSpace(poolID) == "" || poolID == "." || poolID == ".." {
+		return nil, &APIError{StatusCode: http.StatusBadRequest, Message: "invalid poolId"}
+	}
 	var out BudgetPoolState
 	if err := c.doJSON(ctx, http.MethodGet, "/v1/budget-pools/"+url.PathEscape(poolID), nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListAuditEvents returns a page of audit events and the server's chain status.
+// Nil parameters leave pagination defaults to the server.
+func (c *Client) ListAuditEvents(ctx context.Context, afterSeq *uint64, limit *int) (*AuditListResponse, error) {
+	query := url.Values{}
+	if afterSeq != nil {
+		query.Set("after_seq", formatAfterSeq(*afterSeq))
+	}
+	if limit != nil {
+		query.Set("limit", strconv.Itoa(*limit))
+	}
+	path := "/v1/audit"
+	if len(query) != 0 {
+		path += "?" + query.Encode()
+	}
+	var out AuditListResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

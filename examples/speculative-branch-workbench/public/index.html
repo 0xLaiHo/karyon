@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>Branch workbench · Karyon</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f3f5f6, #101519);
+    --panel: light-dark(white, #171e24);
+    --line: light-dark(#d4dce0, #34414b);
+    --ink: light-dark(#142733, #eef5fb);
+    --muted: light-dark(#536775, #a9bac5);
+    --accent: light-dark(#006951, #67e2bd);
+    --selected: light-dark(#e0f6ee, #17392f);
+    --error: light-dark(#ac3122, #ffa195);
+    --mono: ui-monospace, 'Cascadia Code', Menlo, monospace;
+    font: 14px/1.5 system-ui, sans-serif;
+    color: var(--ink);
+    background: var(--page);
+  }
+  * { box-sizing: border-box }
+  body { max-width: 1440px; margin: auto; padding: 0 clamp(14px, 4vw, 64px) 36px }
+  h1, h2, h3, p, pre, ul { margin: 0 }
+  h1, h2 { font-size: 1.35rem; letter-spacing: -.03em }
+  h3 { font-size: 1rem }
+  a { color: var(--accent); font-weight: 600; text-underline-offset: 3px }
+  small, label, .muted { font-size: .875rem; color: var(--muted) }
+  code, pre, input { font: .9rem/1.55 var(--mono) }
+  p, code, a, h2 { overflow-wrap: anywhere }
+  button, input, .button {
+    color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 6px; padding: 8px 12px; min-height: 38px;
+  }
+  button, .button { font: 600 .92rem/1.45 system-ui, sans-serif; cursor: pointer; text-decoration: none }
+  button:disabled, input:disabled { opacity: .55; cursor: not-allowed }
+  button:not(:disabled):hover, .button:hover { border-color: var(--accent); color: var(--accent) }
+  .primary, button.primary:not(:disabled):hover { background: var(--accent); color: var(--panel); border-color: var(--accent) }
+  .primary:not(:disabled):hover { filter: brightness(.92) }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+  input { display: block; margin-top: 4px; width: 100%; min-width: 0 }
+  [type=number] { width: 6.4rem }
+  [hidden], p:empty { display: none !important }
+  .row, form { display: flex; gap: 10px; align-items: center; flex-wrap: wrap }
+  .spread { justify-content: space-between }
+  .grow { flex: 1; min-width: 9rem }
+  .stack { display: grid; gap: 16px; min-width: 0; align-content: start }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; min-width: 0 }
+  header { padding: 24px 0 }
+  header svg { color: var(--accent) }
+  header strong { font-size: 1.1rem; padding-right: 12px; border-right: 1px solid var(--line) }
+  main { display: grid; gap: 20px; grid-template-columns: clamp(240px, 24vw, 330px) minmax(0, 1fr) }
+  aside { align-self: start }
+  aside.panel { padding: 14px }
+  aside h2 { font-size: 1rem }
+  ul { list-style: none; padding: 0; max-height: 74vh; overflow: auto }
+  ul ul { padding-left: 10px; margin-left: 8px; border-left: 1px solid var(--line); max-height: none; overflow: visible }
+  .node { width: 100%; text-align: left; margin: 2px 0; border-color: transparent; padding: 9px }
+  .node b, .node small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+  .node small { font-weight: 400; font-family: var(--mono); margin-top: 3px }
+  .node[aria-current] { color: var(--accent); background: var(--selected) }
+  .node:focus-visible { outline-offset: -2px }
+  #lifecycle { font: 600 .85rem var(--mono); padding: 4px 8px; border-radius: 4px; background: var(--page) }
+  #lifecycle.ready { color: var(--accent); background: var(--selected) }
+  #details { gap: 8px }
+  .tools { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px }
+  form { align-items: end }
+  .error { color: var(--error) }
+  #events, #output {
+    height: clamp(210px, 32vh, 540px); padding: 14px; overflow: auto;
+    border: 1px solid var(--line); border-radius: 6px; background: var(--page);
+    white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext;
+  }
+  #events > div { border-bottom: 1px solid var(--line); padding: 6px 0 }
+  #events:empty::before { content: 'No events received yet.'; color: var(--muted) }
+  #stdin { margin: 0 }
+  @media (max-width: 1040px) { .tools { grid-template-columns: minmax(0, 1fr) } }
+  @media (max-width: 720px) {
+    main { grid-template-columns: minmax(0, 1fr) }
+    ul { max-height: 34vh }
+    header { padding: 16px 0 }
+    .panel { padding: 14px }
+  }
+</style>
+</head>
+<body>
+<header class="row">
+  <svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+    <path d="M6 7v14m0-7h6c5 0 3-8 7-8m-7 8c5 0 3 8 7 8"/>
+    <circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="23" r="2.5"/>
+    <circle cx="22" cy="6" r="2.5"/><circle cx="22" cy="22" r="2.5"/>
+  </svg>
+  <strong>Karyon</strong><h1>Branch workbench</h1>
+</header>
+<main>
+  <aside class="panel stack" aria-labelledby="branches">
+    <div class="row spread">
+      <h2 id="branches">Capsules <small id="total"></small></h2>
+      <button id="refresh">Refresh</button>
+    </div>
+    <p id="treeStatus" role="status">Loading capsules…</p>
+    <ul id="tree" aria-label="Branch tree"></ul>
+  </aside>
+  <div class="stack">
+    <p id="error" class="error" role="alert"></p>
+    <p id="notice" role="status"></p>
+    <div class="stack" id="review" hidden>
+      <section id="details" class="panel stack" aria-label="Selected capsule">
+        <div class="row spread">
+          <div class="row"><h2 id="label"></h2><span id="lifecycle"></span></div>
+          <a class="button" id="archive" target="_blank" rel="noopener">Export archive ↓</a>
+        </div>
+        <code id="capsule"></code>
+        <p id="lineage" class="muted"></p>
+      </section>
+      <div class="tools">
+        <section class="panel stack">
+          <h3>Fork N Branches</h3>
+          <form id="fork">
+            <label>Count<input id="count" type="number" value="2" min="1" max="64" required></label>
+            <label class="grow">Label prefix<input id="prefix" value="preview" maxlength="128" required></label>
+            <button id="submitFork" class="primary">Fork</button>
+          </form>
+          <p class="muted" id="forkHint"></p>
+        </section>
+        <section class="panel stack">
+          <h3>HTTP preview</h3>
+          <form id="preview">
+            <label>Guest port<input id="port" type="number" min="1" max="65535" value="8080" required></label>
+            <button id="forward">Start preview</button>
+          </form>
+          <a id="previewLink" target="_blank" rel="noopener noreferrer" hidden></a>
+          <p class="muted" id="previewHint">Start an HTTP server inside this capsule first.</p>
+        </section>
+      </div>
+      <section class="panel stack" aria-labelledby="terminal">
+        <div class="row spread">
+          <div class="row"><h3 id="terminal">Shell</h3><span id="ptyStatus" class="muted" role="status">Disconnected</span></div>
+          <div class="row">
+            <button id="copy">Copy CLI command</button>
+            <button id="attach">Attach shell</button>
+          </div>
+        </div>
+        <code id="cli"></code>
+        <p class="muted" id="copyStatus" role="status"></p>
+        <div class="stack" id="session" hidden>
+          <pre id="output" tabindex="0" aria-label="Shell output"></pre>
+          <form id="send">
+            <input class="grow" id="stdin" aria-label="Shell command" placeholder="Enter a shell command" autocomplete="off" spellcheck="false">
+            <button id="run">Send</button>
+            <button type="button" id="interrupt">Ctrl+C</button>
+          </form>
+          <small>Switching branches disconnects the shell. Use the CLI for full-screen programs.</small>
+        </div>
+      </section>
+      <section class="panel stack" aria-labelledby="log">
+        <div class="row spread">
+          <div class="row"><h3 id="log">Events</h3><span id="eventStatus" role="status" class="muted"></span></div>
+          <button id="follow">Pause</button>
+        </div>
+        <pre id="events" tabindex="0" aria-label="Capsule event stream"></pre>
+      </section>
+    </div>
+  </div>
+</main>
+<script type="module">
+  const $ = id => document.getElementById(id);
+  const endpoint = op => '/api/capsules/' + encodeURIComponent(current.capsuleId) + '/' + op;
+  let current, events, shell, pendingFork;
+  let busy = false;
+
+  async function api(path, method = 'GET', body) {
+    const response = await fetch(path, {
+      method, cache: 'no-store',
+      headers: body && { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (response.status === 204) return;
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Request failed (HTTP ' + response.status + ')');
+    return data;
+  }
+
+  function controls() {
+    const ready = current?.lifecycle.toLowerCase() === 'ready';
+    $('refresh').disabled = busy;
+    for (const button of $('tree').querySelectorAll('button')) button.disabled = busy;
+    $('submitFork').disabled = busy || !ready || !!shell;
+    $('prefix').disabled = $('count').disabled = busy;
+    $('forkHint').textContent = shell ? 'Disconnect the shell before forking.'
+      : ready ? 'Children share the parent’s budget pool.' : 'Select a ready parent to fork.';
+    $('port').disabled = busy || !!current?.previewUrl;
+    $('forward').disabled = busy || (!ready && !current?.previewUrl);
+    $('attach').disabled = !shell && (busy || !ready);
+    $('attach').textContent = shell ? 'Disconnect' : 'Attach shell';
+    $('stdin').disabled = $('run').disabled = $('interrupt').disabled = shell?.readyState !== WebSocket.OPEN;
+  }
+
+  async function action(message, task) {
+    if (busy) return;
+    busy = true;
+    controls();
+    $('notice').textContent = message;
+    $('error').textContent = '';
+    try {
+      $('notice').textContent = await task() || '';
+    } catch (error) {
+      $('notice').textContent = '';
+      $('error').textContent = error.message;
+    } finally {
+      busy = false;
+      controls();
+    }
+  }
+
+  function branchName(node) {
+    return node.branchLabel || (node.parentId ? 'Unlabeled branch' : 'Root capsule');
+  }
+
+  function showPreview() {
+    const url = current.previewUrl;
+    $('forward').textContent = url ? 'Stop preview' : 'Start preview';
+    $('previewHint').hidden = !!url;
+    $('previewLink').hidden = !url;
+    if (url) {
+      if (!/^http:\/\/127\.0\.0\.1:\d{1,5}\/?$/.test(url)) throw new Error('Invalid preview URL');
+      $('previewLink').href = url;
+      $('previewLink').textContent = url + ' ↗';
+    }
+  }
+
+  function select(node, button) {
+    const changed = current?.capsuleId !== node?.capsuleId;
+    if (changed) {
+      events?.close();
+      disconnect();
+      $('output').textContent = $('events').textContent = $('copyStatus').textContent = '';
+      $('session').hidden = true;
+      $('port').value = 8080;
+    }
+    current = node;
+    $('review').hidden = !node;
+    if (!node) return;
+    $('tree').querySelector('[aria-current]')?.removeAttribute('aria-current');
+    button.setAttribute('aria-current', 'true');
+    $('label').textContent = branchName(node);
+    $('lifecycle').textContent = node.lifecycle;
+    $('lifecycle').classList.toggle('ready', node.lifecycle.toLowerCase() === 'ready');
+    $('capsule').textContent = node.capsuleId;
+    $('lineage').textContent = [
+      node.parentId && 'Parent ' + node.parentId,
+      node.budgetPoolId && 'Pool ' + node.budgetPoolId,
+      node.createdAtMs && 'Created ' + new Date(node.createdAtMs).toLocaleString(),
+    ].filter(Boolean).join(' · ');
+    $('archive').href = endpoint('archive');
+    const ns = !node.namespace || node.namespace === 'default' ? '' : '--namespace ' + quote(node.namespace) + ' ';
+    $('cli').textContent = 'karyon exec -it ' + ns + quote(node.capsuleId) + ' -- /bin/sh';
+    if (node.remotePort) $('port').value = node.remotePort;
+    showPreview();
+    if (changed) follow();
+    controls();
+  }
+
+  function quote(value) {
+    return /^[\w.-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'";
+  }
+
+  async function refresh() {
+    const roots = await api('/api/tree');
+    $('tree').replaceChildren();
+    const nodes = new Map();
+    function render(node, list) {
+      const item = document.createElement('li');
+      const button = document.createElement('button');
+      const name = document.createElement('b');
+      const detail = document.createElement('small');
+      name.textContent = branchName(node);
+      detail.textContent = node.capsuleId.slice(0, 13) + ' · ' + node.lifecycle;
+      button.className = 'node';
+      button.title = node.capsuleId;
+      button.append(name, detail);
+      button.onclick = () => {
+        $('notice').textContent = $('error').textContent = '';
+        select(node, button);
+      };
+      nodes.set(node.capsuleId, [node, button]);
+      item.append(button);
+      if (node.children.length) {
+        const nested = document.createElement('ul');
+        for (const child of node.children) render(child, nested);
+        item.append(nested);
+      }
+      list.append(item);
+    }
+    for (const node of roots) render(node, $('tree'));
+    $('total').textContent = nodes.size;
+    $('treeStatus').textContent = nodes.size ? '' : 'Acquire a parent capsule in this namespace, then refresh.';
+    const ready = [...nodes.values()].find(([node]) => node.lifecycle.toLowerCase() === 'ready');
+    select(...(nodes.get(current?.capsuleId) || ready || nodes.values().next().value || []));
+  }
+
+  $('fork').onsubmit = event => {
+    event.preventDefault();
+    action('Forking branches…', async () => {
+      const request = { parentId: current.capsuleId, count: $('count').valueAsNumber,
+        label: $('prefix').value.trim(), timeoutMs: 30000 };
+      if (!request.label) throw new Error('Enter a label prefix.');
+      const key = JSON.stringify(request);
+      // Retry an uncertain result with the identical key, even after refreshing the tree.
+      if (pendingFork?.key !== key) pendingFork = { key, id: crypto.randomUUID() };
+      let result;
+      try {
+        result = await api('/api/fork-many', 'POST', { ...request, idempotencyKey: pendingFork.id });
+      } catch (error) {
+        throw new Error(error.message + ' Retry unchanged to reuse the same request key.');
+      }
+      pendingFork = null;
+      const ready = result.children.filter(child => child.ready).length;
+      try {
+        await refresh();
+      } catch (error) {
+        throw new Error('Fork completed. Refresh the tree before forking again. ' + error.message);
+      }
+      return ready + ' of ' + result.children.length + ' branches ready.';
+    });
+  };
+
+  $('preview').onsubmit = event => {
+    event.preventDefault();
+    const stop = !!current.previewUrl;
+    action(stop ? 'Stopping preview…' : 'Starting preview…', async () => {
+      if (stop) {
+        await api(endpoint('preview'), 'DELETE');
+        current.previewUrl = current.remotePort = null;
+      } else {
+        const remotePort = $('port').valueAsNumber;
+        const { previewUrl } = await api(endpoint('preview'), 'POST', { remotePort });
+        Object.assign(current, { previewUrl, remotePort });
+      }
+      showPreview();
+    });
+  };
+
+  function append(box, text, maxRows) {
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+    if (maxRows) {
+      const row = document.createElement('div');
+      row.textContent = text;
+      box.append(row);
+      while (box.childElementCount > maxRows) box.firstChild.remove();
+    } else {
+      box.textContent = (box.textContent + text).slice(-65536);
+    }
+    if (atEnd) box.scrollTop = box.scrollHeight;
+  }
+
+  function follow() {
+    $('events').textContent = '';
+    $('follow').textContent = 'Pause';
+    $('eventStatus').textContent = 'Connecting…';
+    const source = events = new EventSource(endpoint('events'));
+    source.onopen = () => { $('eventStatus').textContent = 'Live'; };
+    source.onmessage = event => {
+      const entry = JSON.parse(event.data);
+      // A bounded subscriber can receive a gap marker with no timestamp.
+      const time = entry.timestampMs == null ? 'Gap' : new Date(entry.timestampMs).toLocaleTimeString();
+      append($('events'), '#' + entry.seq + '  ' + time + '  ' + JSON.stringify(entry.payload).slice(0, 8192), 250);
+    };
+    source.onerror = () => {
+      if (current.lifecycle.toLowerCase() === 'released') pause('Released');
+      else if (source.readyState === EventSource.CLOSED) pause('Stream closed');
+      else $('eventStatus').textContent = 'Reconnecting…';
+    };
+    source.addEventListener('upstreamError', event => pause(JSON.parse(event.data).error));
+  }
+
+  function pause(status) {
+    events.close();
+    $('eventStatus').textContent = status;
+    $('follow').textContent = 'Reload stream';
+  }
+  $('follow').onclick = () => events.readyState === EventSource.CLOSED ? follow() : pause('Paused');
+
+  function disconnect(status = 'Disconnected') {
+    shell?.close();
+    shell = null;
+    $('ptyStatus').textContent = status;
+    $('stdin').value = '';
+    controls();
+  }
+
+  $('attach').onclick = () => {
+    if (shell) return disconnect();
+    const url = new URL(endpoint('pty'), location.href);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = shell = new WebSocket(url);
+    const decoder = new TextDecoder();
+    socket.binaryType = 'arraybuffer';
+    $('session').hidden = false;
+    $('ptyStatus').textContent = 'Connecting…';
+    $('output').textContent = '';
+    controls();
+    socket.onopen = () => {
+      if (shell !== socket) return;
+      $('ptyStatus').textContent = 'Connected';
+      controls();
+      $('stdin').focus();
+    };
+    socket.onmessage = event => {
+      if (shell !== socket) return;
+      const text = decoder.decode(event.data, { stream: true });
+      append($('output'), text.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\r/g, ''));
+    };
+    socket.onclose = event => {
+      if (shell === socket) disconnect(event.wasClean ? 'Shell closed' : 'Connection lost. Check the capsule and retry.');
+    };
+  };
+
+  function send(text) {
+    if (shell?.readyState !== WebSocket.OPEN) return;
+    shell.send(new TextEncoder().encode(text));
+    $('stdin').focus();
+  }
+  $('send').onsubmit = event => {
+    event.preventDefault();
+    send($('stdin').value + '\r');
+    $('stdin').value = '';
+  };
+  $('interrupt').onclick = () => send('\x03');
+  $('copy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText($('cli').textContent);
+      $('copyStatus').textContent = 'Command copied';
+    } catch {
+      $('copyStatus').textContent = 'Select the command above to copy it manually.';
+    }
+  };
+  $('refresh').onclick = () => action('Refreshing…', refresh);
+  window.addEventListener('pagehide', () => { events?.close(); disconnect(); });
+  window.addEventListener('pageshow', event => { if (event.persisted && current) follow(); });
+  $('treeStatus').textContent = '';
+  action('Loading capsules…', refresh);
+</script>
+</body>
+</html>

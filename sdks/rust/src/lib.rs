@@ -1,13 +1,27 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod audit;
+mod events;
+mod websocket;
+
+pub use audit::{AuditApi, AuditListResponse};
+pub use events::{SseFrame, parse_sse_frames};
+pub use websocket::{PortForwardSession, PtySession};
+
 use karyon_control::{
     AcquireApiResponse, BlackboardEntry, BlackboardLease, ExecApiResponse,
-    GovernanceProbeApiResponse, JobArchiveResponse, JobEvent, JobRunRecord, ParkedJobApproval,
-    ReleaseApiResponse, SnapshotUploadResponse, SubmitJobRequest, TurnApiResponse,
+    GovernanceProbeApiResponse, JobArchiveResponse, JobEvent, ParkedJobApproval,
+    ReleaseApiResponse, SnapshotUploadResponse, TurnApiResponse,
 };
-use karyon_schema::{
-    ApprovalRequest, BudgetPoolSpec, BudgetPoolState, CapabilityGrant, CapsuleId, CapsuleRecord,
-    CapsuleSpec, Epoch, ForkOutcome, ForkRequestParams, GrantScope, KaryonEvent, Namespace,
+pub use karyon_control::{
+    CandidateVerification, JobRunRecord, SubmitJobRequest,
+    audit::{AuditChainCheckpoint, verify_audit_chain_from_checkpoint},
+    job_store::{CandidateTurn, JobSubmission},
+};
+pub use karyon_schema::{
+    ApprovalEvent, ApprovalRequest, BudgetPoolSpec, BudgetPoolState, CapabilityGrant, CapsuleId,
+    CapsuleRecord, CapsuleSpec, Epoch, ForkManyOutcome, ForkManyRequestParams, ForkOutcome,
+    ForkRequestParams, GovernanceAuditEvent, GrantScope, KaryonEvent, Namespace,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -135,55 +149,6 @@ pub struct SnapshotDownloadReceipt {
     pub bytes: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SseFrame {
-    pub id: Option<String>,
-    pub event: Option<String>,
-    pub data: String,
-}
-
-/// Parses an RFC/WHATWG Server-Sent Events (`text/event-stream`) payload into discrete `SseFrame`s.
-pub fn parse_sse_frames(raw: &str) -> Vec<SseFrame> {
-    let mut frames = Vec::new();
-    let mut id: Option<String> = None;
-    let mut event: Option<String> = None;
-    let mut data_lines: Vec<String> = Vec::new();
-
-    for raw_line in raw.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            if id.is_some() || event.is_some() || !data_lines.is_empty() {
-                frames.push(SseFrame {
-                    id: id.take(),
-                    event: event.take(),
-                    data: data_lines.join("\n"),
-                });
-                data_lines.clear();
-            }
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("id:") {
-            id = Some(v.trim().to_owned());
-        } else if let Some(v) = line.strip_prefix("event:") {
-            event = Some(v.trim().to_owned());
-        } else if let Some(v) = line.strip_prefix("data:") {
-            data_lines.push(v.trim_start().to_owned());
-        }
-    }
-    if id.is_some() || event.is_some() || !data_lines.is_empty() {
-        frames.push(SseFrame {
-            id,
-            event,
-            data: data_lines.join("\n"),
-        });
-    }
-    frames
-}
-
 /// Official Rust SDK client for the Karyon Control Plane `/v1/*` OpenAPI, SSE & WebSocket PTY contract,
 /// supporting multi-Server seed failover, health probing, and `Last-Event-ID` stream auto-reconnect.
 #[derive(Clone)]
@@ -223,9 +188,8 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     )
 }
 
-fn retry_after(response: &reqwest::Response) -> Duration {
-    response
-        .headers()
+fn retry_after(headers: &http::HeaderMap) -> Duration {
+    headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok()?.trim().parse::<f64>().ok())
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
@@ -237,6 +201,57 @@ fn jittered_delay(base_ms: u64) -> Duration {
     // An independently seeded hash spreads concurrent clients over +/-25%.
     let jitter_us = RandomState::new().hash_one(()) % (base_ms * 500 + 1);
     Duration::from_micros(base_ms * 750 + jitter_us)
+}
+
+// HTTP requests and WebSocket handshakes share an election budget. A Retry-After
+// hint delays the next sweep, never the next seed in the current sweep.
+struct SeedRetries {
+    start: usize,
+    idx: usize,
+    count: usize,
+    started: tokio::time::Instant,
+    budget: Duration,
+    base_ms: u64,
+    hint: Duration,
+}
+
+impl SeedRetries {
+    fn new(client: &KaryonClient) -> Self {
+        let count = client.base_urls.len();
+        let start = client.active_seed.load(Ordering::Relaxed) % count;
+        Self {
+            start,
+            idx: start,
+            count,
+            started: tokio::time::Instant::now(),
+            budget: client.failover_budget.min(client.timeout),
+            base_ms: 50,
+            hint: Duration::ZERO,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.budget.saturating_sub(self.started.elapsed())
+    }
+
+    async fn advance(&mut self) -> Option<Duration> {
+        if self.remaining().is_zero() {
+            return None;
+        }
+        let next = (self.idx + 1) % self.count;
+        if next == self.start {
+            let delay = jittered_delay(self.base_ms).max(self.hint);
+            tokio::time::sleep(delay.min(self.remaining())).await;
+            self.base_ms = (self.base_ms * 2).min(800);
+            self.hint = Duration::ZERO;
+        }
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return None;
+        }
+        self.idx = next;
+        Some(remaining)
+    }
 }
 
 fn http_to_ws_base(base: &str) -> String {
@@ -500,37 +515,22 @@ impl KaryonClient {
         retryable: bool,
         mut build: impl FnMut(&str) -> reqwest::RequestBuilder,
     ) -> Result<(usize, reqwest::Response), SdkError> {
-        let start = self.active_seed.load(Ordering::Relaxed) % self.base_urls.len();
-        let mut idx = start;
-        let started = tokio::time::Instant::now();
-        let budget = self.failover_budget.min(self.timeout);
-        let mut base_ms = 50;
-        let mut hint = Duration::ZERO;
-        let mut result = build(&self.base_urls[idx]).send().await;
-        while retryable && started.elapsed() < budget {
+        let mut retries = SeedRetries::new(self);
+        let mut result = build(&self.base_urls[retries.idx]).send().await;
+        while retryable && !retries.remaining().is_zero() {
             match &result {
                 Ok(resp) if is_retryable_status(resp.status()) => {
-                    hint = hint.max(retry_after(resp));
+                    retries.hint = retries.hint.max(retry_after(resp.headers()));
                 }
                 Err(err) if err.is_connect() || err.is_timeout() || err.is_request() => {}
                 _ => break,
             }
-            // A Retry-After hint only delays the next sweep, never the next seed.
-            let next = (idx + 1) % self.base_urls.len();
-            if next == start {
-                let remaining = budget.saturating_sub(started.elapsed());
-                tokio::time::sleep(jittered_delay(base_ms).max(hint).min(remaining)).await;
-                base_ms = (base_ms * 2).min(800);
-                hint = Duration::ZERO;
-            }
-            let remaining = budget.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
+            let Some(remaining) = retries.advance().await else {
                 break;
-            }
-            idx = next;
+            };
             drop(result);
             // Bound retry connection/headers without shortening a successful stream.
-            result = tokio::time::timeout(remaining, build(&self.base_urls[idx]).send())
+            result = tokio::time::timeout(remaining, build(&self.base_urls[retries.idx]).send())
                 .await
                 .map_err(|_| SdkError::Timeout("Karyon server failover".into()))?;
         }
@@ -539,8 +539,8 @@ impl KaryonClient {
         if !status.is_success() {
             // A transient response can stall after headers. Keep the status
             // even when no more of its error body fits in the retry window.
-            let message = if retryable && is_retryable_status(status) && !budget.is_zero() {
-                tokio::time::timeout(budget.saturating_sub(started.elapsed()), response.text())
+            let message = if retryable && is_retryable_status(status) && !retries.budget.is_zero() {
+                tokio::time::timeout(retries.remaining(), response.text())
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -550,8 +550,8 @@ impl KaryonClient {
             };
             return Err(api_error(status, message));
         }
-        self.active_seed.store(idx, Ordering::Relaxed);
-        Ok((idx, response))
+        self.active_seed.store(retries.idx, Ordering::Relaxed);
+        Ok((retries.idx, response))
     }
 
     pub fn capsules(&self) -> CapsulesApi<'_> {
@@ -565,6 +565,23 @@ impl KaryonClient {
     pub async fn openapi(&self) -> Result<Value, SdkError> {
         self.request_idempotent_json(reqwest::Method::GET, "/v1/openapi.json", None)
             .await
+    }
+
+    async fn post_with_key<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        idempotency_key: &str,
+        body: &impl Serialize,
+    ) -> Result<T, SdkError> {
+        let resp = self
+            .send_with_failover(!idempotency_key.trim().is_empty(), |base| {
+                self.http
+                    .post(format!("{base}{path}"))
+                    .header("Idempotency-Key", idempotency_key)
+                    .json(body)
+            })
+            .await?;
+        Ok(resp.json().await?)
     }
 
     async fn request_idempotent_json<T: serde::de::DeserializeOwned>(
@@ -658,6 +675,14 @@ impl KaryonClient {
 
     pub fn budgets(&self) -> BudgetsApi<'_> {
         BudgetsApi { client: self }
+    }
+
+    pub fn budget_pools(&self) -> BudgetsApi<'_> {
+        self.budgets()
+    }
+
+    pub fn audit(&self) -> AuditApi<'_> {
+        AuditApi { client: self }
     }
 
     pub fn blackboard(&self) -> BlackboardApi<'_> {
@@ -856,17 +881,30 @@ impl<'a> CapsulesApi<'a> {
         idempotency_key: &str,
         params: &ForkRequestParams,
     ) -> Result<ForkOutcome, SdkError> {
-        let resp = self
-            .client
-            .send_with_failover(!idempotency_key.trim().is_empty(), |base| {
-                self.client
-                    .http
-                    .post(format!("{base}/v1/capsules/{}/fork", parent_id.0))
-                    .header("Idempotency-Key", idempotency_key)
-                    .json(params)
-            })
-            .await?;
-        Ok(resp.json().await?)
+        let parent = encode_path_segment(&parent_id.0);
+        self.client
+            .post_with_key(
+                &format!("/v1/capsules/{parent}/fork"),
+                idempotency_key,
+                params,
+            )
+            .await
+    }
+
+    pub async fn fork_many_with_key(
+        &self,
+        parent_id: &CapsuleId,
+        idempotency_key: &str,
+        params: &ForkManyRequestParams,
+    ) -> Result<ForkManyOutcome, SdkError> {
+        let parent = encode_path_segment(&parent_id.0);
+        self.client
+            .post_with_key(
+                &format!("/v1/capsules/{parent}/fork-many"),
+                idempotency_key,
+                params,
+            )
+            .await
     }
 
     pub async fn run_turn(
@@ -961,210 +999,6 @@ impl<'a> CapsulesApi<'a> {
         Ok(resp.bytes().await?.to_vec())
     }
 
-    /// Reads SSE events from `/v1/capsules/{id}/events`, supporting explicit `Last-Event-ID`
-    /// resume, multi-server failover, and surfacing `KaryonEventPayload::EvictionGap`.
-    pub async fn events_since(
-        &self,
-        capsule_id: &CapsuleId,
-        after_seq: u64,
-    ) -> Result<Vec<KaryonEvent>, SdkError> {
-        let resp = self
-            .client
-            .send_with_failover(true, |base| {
-                self.client
-                    .http
-                    .get(format!("{base}/v1/capsules/{}/events", capsule_id.0))
-                    .header("Last-Event-ID", after_seq.to_string())
-            })
-            .await?;
-        let raw = resp.text().await?;
-        let mut events = Vec::new();
-        for frame in parse_sse_frames(&raw) {
-            if !frame.data.trim().is_empty() {
-                events.push(serde_json::from_str::<KaryonEvent>(&frame.data)?);
-            }
-        }
-        Ok(events)
-    }
-
-    /// Long-lived live SSE stream (`?follow=true`) with automatic `Last-Event-ID` reconnection
-    /// across `base_urls` replicas whenever a Control server dies or drops the stream (Ticket 09).
-    pub fn stream_events_ha(
-        &self,
-        capsule_id: &CapsuleId,
-        after_seq: u64,
-    ) -> tokio::sync::mpsc::Receiver<Result<KaryonEvent, SdkError>> {
-        use futures::StreamExt;
-        let (tx, rx) = tokio::sync::mpsc::channel(256);
-        let client = self.client.clone();
-        let cid = capsule_id.0.clone();
-
-        tokio::spawn(async move {
-            let mut cursor = after_seq;
-            loop {
-                let opened = tokio::select! {
-                    () = tx.closed() => break,
-                    result = client.send_to_seeds(true, |base| {
-                        client.apply_headers(
-                            client.http
-                                .get(format!("{base}/v1/capsules/{cid}/events?follow=true"))
-                                .header("Last-Event-ID", cursor.to_string()),
-                        )
-                    }) => result,
-                };
-                match opened {
-                    Ok((idx, resp)) => {
-                        let mut byte_stream = resp.bytes_stream();
-                        let mut buf = String::new();
-                        let mut stream_err = false;
-
-                        while let Some(chunk_res) = byte_stream.next().await {
-                            match chunk_res {
-                                Ok(bytes) => {
-                                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                                    while let Some(pos) = find_sse_frame_boundary(&buf) {
-                                        let raw_frame = buf[..pos].to_owned();
-                                        let drain_len = if buf[pos..].starts_with("\r\n\r\n") {
-                                            pos + 4
-                                        } else {
-                                            pos + 2
-                                        };
-                                        buf.drain(..drain_len);
-                                        for frame in parse_sse_frames(&raw_frame) {
-                                            if let Some(id_s) = &frame.id
-                                                && let Ok(parsed_id) = id_s.parse::<u64>()
-                                                && parsed_id > cursor
-                                            {
-                                                cursor = parsed_id;
-                                            }
-                                            if !frame.data.trim().is_empty() {
-                                                match serde_json::from_str::<KaryonEvent>(&frame.data) {
-                                                    Ok(ev) => {
-                                                        if ev.seq > cursor {
-                                                            cursor = ev.seq;
-                                                        }
-                                                        if tx.send(Ok(ev)).await.is_err() {
-                                                            return;
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        if tx.send(Err(SdkError::Json(e))).await.is_err() {
-                                                            return;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_) => {
-                                    stream_err = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Rotate to the next replica and seamlessly resume with `Last-Event-ID: cursor`.
-                        if client.base_urls.len() > 1 {
-                            client
-                                .active_seed
-                                .store((idx + 1) % client.base_urls.len(), Ordering::Relaxed);
-                        } else if !stream_err {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        break;
-                    }
-                }
-            }
-        });
-
-        rx
-    }
-
-    /// Opens an interactive WebSocket binary PTY session against `/v1/capsules/{id}/pty` with
-    /// automatic multi-server failover across `base_urls` (Ticket 09).
-    pub async fn open_pty(
-        &self,
-        capsule_id: &CapsuleId,
-        command: &[&str],
-        cols: u16,
-        rows: u16,
-    ) -> Result<PtySession, SdkError> {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-
-        let start = self.client.active_seed.load(Ordering::Relaxed) % self.client.base_urls.len();
-        let mut last_err = String::from("no servers configured");
-        for offset in 0..self.client.base_urls.len() {
-            let idx = (start + offset) % self.client.base_urls.len();
-            let base = &self.client.base_urls[idx];
-            let mut url = reqwest::Url::parse(&format!(
-                "{}/v1/capsules/{}/pty",
-                http_to_ws_base(base),
-                encode_path_segment(&capsule_id.0)
-            ))
-            .map_err(|e| SdkError::Api {
-                status: 400,
-                message: e.to_string(),
-            })?;
-            {
-                let mut qp = url.query_pairs_mut();
-                qp.append_pair("cols", &cols.max(1).to_string());
-                qp.append_pair("rows", &rows.max(1).to_string());
-                if !command.is_empty() {
-                    let owned: Vec<String> = command.iter().map(|s| (*s).to_owned()).collect();
-                    qp.append_pair("cmd", &serde_json::to_string(&owned)?);
-                }
-            }
-            let mut req = url.as_str().into_client_request().map_err(|e| SdkError::Api {
-                status: 400,
-                message: e.to_string(),
-            })?;
-            if let Ok(hv) = self.client.namespace.0.parse() {
-                req.headers_mut().insert("X-Karyon-Namespace", hv);
-            }
-            if let Some(ref k) = self.client.api_key
-                && let Ok(hv) = format!("Bearer {k}").parse()
-            {
-                req.headers_mut().insert("Authorization", hv);
-            }
-            if let Some(ref tp) = self.client.traceparent
-                && let Ok(hv) = tp.parse()
-            {
-                req.headers_mut()
-                    .insert(karyon_schema::TRACEPARENT_HEADER, hv);
-            }
-            let connection = if url.scheme() == "wss"
-                && !self.client.cluster_ca_certs_der.is_empty()
-            {
-                let connector = cluster_ws_connector(&self.client.cluster_ca_certs_der)?;
-                tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
-                    .await
-            } else {
-                tokio_tungstenite::connect_async(req).await
-            };
-            match connection {
-                Ok((ws, _)) => {
-                    self.client.active_seed.store(idx, Ordering::Relaxed);
-                    return Ok(PtySession { ws });
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                    self.client
-                        .active_seed
-                        .store((idx + 1) % self.client.base_urls.len(), Ordering::Relaxed);
-                }
-            }
-        }
-        Err(SdkError::Api {
-            status: 503,
-            message: format!("PTY WebSocket connect failed across all seeds: {last_err}"),
-        })
-    }
-
     pub async fn release(&self, capsule_id: &CapsuleId) -> Result<ReleaseApiResponse, SdkError> {
         let resp = self
             .client
@@ -1182,16 +1016,39 @@ impl<'a> CapsulesApi<'a> {
         capsule_id: &CapsuleId,
         grant: &CapabilityGrant,
     ) -> Result<(), SdkError> {
+        let id = encode_path_segment(&capsule_id.0);
         let _ = self
             .client
             .send_with_failover(false, |base| {
                 self.client
                     .http
-                    .post(format!("{base}/v1/capsules/{}/grants", capsule_id.0))
+                    .post(format!("{base}/v1/capsules/{id}/grants"))
                     .json(grant)
             })
             .await?;
         Ok(())
+    }
+
+    /// Control acknowledges revocation with 204 (represented by JSON null).
+    pub async fn revoke_grant(
+        &self,
+        capsule_id: &CapsuleId,
+        grant_id: &str,
+    ) -> Result<Value, SdkError> {
+        let id = encode_path_segment(&capsule_id.0);
+        let grant = encode_path_segment(grant_id);
+        let resp = self
+            .client
+            .send_with_failover(false, |base| {
+                self.client
+                    .http
+                    .post(format!("{base}/v1/capsules/{id}/grants/{grant}/revoke"))
+            })
+            .await?;
+        if resp.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(Value::Null);
+        }
+        Ok(resp.json().await?)
     }
 
     pub async fn probe_governance(
@@ -1216,67 +1073,6 @@ impl<'a> CapsulesApi<'a> {
             })
             .await?;
         Ok(resp.json().await?)
-    }
-}
-
-fn find_sse_frame_boundary(buf: &str) -> Option<usize> {
-    let lf = buf.find("\n\n");
-    let crlf = buf.find("\r\n\r\n");
-    match (lf, crlf) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-/// Live WebSocket PTY session handle returned by `client.capsules().open_pty(...)`.
-pub struct PtySession {
-    ws: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-}
-
-impl PtySession {
-    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), SdkError> {
-        use futures::SinkExt;
-        use tokio_tungstenite::tungstenite::Message;
-        self.ws
-            .send(Message::Binary(bytes.to_vec().into()))
-            .await
-            .map_err(|e| SdkError::Io(std::io::Error::other(e.to_string())))
-    }
-
-    pub async fn resize(&mut self, cols: u16, rows: u16) -> Result<(), SdkError> {
-        use futures::SinkExt;
-        use tokio_tungstenite::tungstenite::Message;
-        let frame = serde_json::json!({ "type": "resize", "cols": cols, "rows": rows }).to_string();
-        self.ws
-            .send(Message::Text(frame.into()))
-            .await
-            .map_err(|e| SdkError::Io(std::io::Error::other(e.to_string())))
-    }
-
-    pub async fn read(&mut self) -> Option<Result<Vec<u8>, SdkError>> {
-        use futures::StreamExt;
-        use tokio_tungstenite::tungstenite::Message;
-        while let Some(item) = self.ws.next().await {
-            match item {
-                Ok(Message::Binary(b)) => return Some(Ok(b.to_vec())),
-                Ok(Message::Text(t)) => return Some(Ok(t.as_bytes().to_vec())),
-                Ok(Message::Close(_)) => return None,
-                Ok(_) => continue,
-                Err(e) => return Some(Err(SdkError::Io(std::io::Error::other(e.to_string())))),
-            }
-        }
-        None
-    }
-
-    pub async fn close(mut self) -> Result<(), SdkError> {
-        use futures::SinkExt;
-        use tokio_tungstenite::tungstenite::Message;
-        let _ = self.ws.send(Message::Close(None)).await;
-        Ok(())
     }
 }
 
@@ -1615,17 +1411,20 @@ impl<'a> JobsApi<'a> {
         req_body: &SubmitJobRequest,
         idempotency_key: &str,
     ) -> Result<JobRunRecord, SdkError> {
-        let resp = self
-            .client
-            .send_with_failover(!idempotency_key.trim().is_empty(), |base| {
-                self.client
-                    .http
-                    .post(format!("{base}/v1/jobs"))
-                    .header("Idempotency-Key", idempotency_key)
-                    .json(req_body)
-            })
-            .await?;
-        Ok(resp.json().await?)
+        self.client
+            .post_with_key("/v1/jobs", idempotency_key, req_body)
+            .await
+    }
+
+    /// Submit a job with per-candidate labels, drivers, models and arguments.
+    pub async fn submit_matrix_with_key(
+        &self,
+        submission: &JobSubmission,
+        idempotency_key: &str,
+    ) -> Result<JobRunRecord, SdkError> {
+        self.client
+            .post_with_key("/v1/jobs", idempotency_key, submission)
+            .await
     }
 
     pub async fn get(&self, job_id: &str) -> Result<JobRunRecord, SdkError> {
@@ -1644,30 +1443,6 @@ impl<'a> JobsApi<'a> {
             .send_with_failover(true, |base| self.client.http.get(format!("{base}/v1/jobs")))
             .await?;
         Ok(resp.json().await?)
-    }
-
-    pub async fn events_since(
-        &self,
-        job_id: &str,
-        after_seq: u64,
-    ) -> Result<Vec<JobEvent>, SdkError> {
-        let resp = self
-            .client
-            .send_with_failover(true, |base| {
-                self.client
-                    .http
-                    .get(format!("{base}/v1/jobs/{job_id}/events"))
-                    .header("Last-Event-ID", after_seq.to_string())
-            })
-            .await?;
-        let raw = resp.text().await?;
-        let mut out = Vec::new();
-        for frame in parse_sse_frames(&raw) {
-            if !frame.data.trim().is_empty() {
-                out.push(serde_json::from_str::<JobEvent>(&frame.data)?);
-            }
-        }
-        Ok(out)
     }
 
     pub async fn archive(&self, job_id: &str) -> Result<JobArchiveResponse, SdkError> {
@@ -1856,11 +1631,16 @@ impl<'a> ApprovalsApi<'a> {
         }
     }
 
+    pub async fn approve(&self, approval_id: &str) -> Result<CapabilityGrant, SdkError> {
+        self.approve_scoped(approval_id, None).await
+    }
+
     pub async fn approve_scoped(
         &self,
         approval_id: &str,
         scope_override: Option<&GrantScope>,
     ) -> Result<CapabilityGrant, SdkError> {
+        let approval_id = encode_path_segment(approval_id);
         let resp = self
             .client
             .send_with_failover(false, |base| {
@@ -1877,6 +1657,7 @@ impl<'a> ApprovalsApi<'a> {
     }
 
     pub async fn deny(&self, approval_id: &str) -> Result<ApprovalRequest, SdkError> {
+        let approval_id = encode_path_segment(approval_id);
         let resp = self
             .client
             .send_with_failover(false, |base| {
@@ -1894,6 +1675,14 @@ pub struct BudgetsApi<'a> {
 }
 
 impl<'a> BudgetsApi<'a> {
+    pub async fn create(&self, spec: &BudgetPoolSpec) -> Result<BudgetPoolState, SdkError> {
+        self.create_pool(spec).await
+    }
+
+    pub async fn get(&self, pool_id: &str) -> Result<BudgetPoolState, SdkError> {
+        self.get_pool(pool_id).await
+    }
+
     /// Send one write. If its acknowledgement is lost, try a linearizable read
     /// without submitting another write. An absent result can still commit later.
     pub async fn create_pool(&self, spec: &BudgetPoolSpec) -> Result<BudgetPoolState, SdkError> {

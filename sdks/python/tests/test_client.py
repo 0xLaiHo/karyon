@@ -22,6 +22,7 @@ import pytest
 from karyon.client import SnapshotChecksumError
 
 from karyon import (
+    ApprovalEvent,
     AsyncKaryonClient,
     CapsuleSpec,
     DEFAULT_HUB_SOCKET,
@@ -486,7 +487,8 @@ def _collect_live_events(client, **options):
     return [event.seq for event in client.iter_capsule_events_ha("cap", **options)]
 
 
-def test_election_live_stream_restarts_budget_and_resumes_cursor(election_client) -> None:
+@pytest.mark.parametrize("max_reconnects", [None, 2])
+def test_election_live_stream_restarts_budget_and_resumes_cursor(election_client, max_reconnects) -> None:
     invoke, sleeps = election_client
     cursors = []
 
@@ -513,8 +515,10 @@ def test_election_live_stream_restarts_budget_and_resumes_cursor(election_client
             return httpx.Response(200, stream=DroppedStream())
         return httpx.Response(200, content=frame(2))
 
-    result = invoke(handler, lambda c: _collect_live_events(c, reconnect_delay=0.1),
-                    seeds="http://lb.local", failover_budget=0.6)
+    result = invoke(
+        handler, lambda c: _collect_live_events(c, max_reconnects=max_reconnects, reconnect_delay=0.1),
+        seeds="http://lb.local", failover_budget=0.6,
+    )
     assert result == [1, 2]
     assert cursors == ["0", "0", "1", "1"]
     assert sleeps == [0.5, 0.1, 0.5]
@@ -552,6 +556,77 @@ def test_election_live_stream_survives_six_transport_sweeps(election_client) -> 
     assert result.seq > 0
     assert hosts == ["a", "b", "c"] * 6 + ["a"]
     assert len(sleeps) == 6
+
+
+def _collect_approvals(client, *, ha=False, **options):
+    if isinstance(client, AsyncKaryonClient):
+        async def collect():
+            stream = client.aiter_approval_events_ha if ha else client.aiter_approval_events
+            return [event async for event in stream(**options)]
+        return collect()
+    stream = client.iter_approval_events_ha if ha else client.iter_approval_events
+    return list(stream(**options))
+
+
+def test_approval_events(election_client) -> None:
+    invoke, sleeps = election_client
+    fx = FX["scenarioParity"]["approvalEvents"]
+
+    def handler(request):
+        assert request.method == fx["method"]
+        assert request.url.raw_path.decode() == fx["path"]
+        assert request.headers["Accept"] == "text/event-stream"
+        assert request.headers["Last-Event-ID"] == str(fx["afterSeq"])
+        return httpx.Response(200, text=": keepalive\n\n" + fx["rawStream"])
+
+    events = invoke(handler, lambda c: _collect_approvals(c, after_seq=fx["afterSeq"]))
+    assert all(isinstance(event, ApprovalEvent) for event in events)
+    assert [event.kind for event in events] == ["approvalParked", "approvalApproved"]
+    assert [event.status for event in events] == ["PENDING", "APPROVED"]
+    assert events[0].approval_id == events[1].approval_id == "approval_1"
+    assert events[1].detail == {"grantId": "grant_approved"}
+    assert not sleeps
+
+
+@pytest.mark.parametrize("interruption", ["disconnect", "evictionGap", "eof"])
+def test_approval_events_ha_resumes_after_last_delivered_event(election_client, interruption) -> None:
+    invoke, sleeps = election_client
+    fx = FX["scenarioParity"]["approvalEvents"]
+    attempts = []
+
+    class Interrupted(httpx.SyncByteStream, httpx.AsyncByteStream):
+        def __iter__(self):
+            first = fx["rawStream"].split("\n\n")[0]
+            yield (first + "\n\n").encode()
+            if interruption == "disconnect":
+                raise httpx.ReadError("server stopped")
+            if interruption == "evictionGap":
+                yield b'id: 9\nevent: evictionGap\ndata: {"droppedCount":8}\n\n'
+
+        async def __aiter__(self):
+            for chunk in self:
+                yield chunk
+
+    def handler(request):
+        assert request.url.raw_path.decode() == fx["path"]
+        assert request.extensions["timeout"]["read"] == 60
+        attempts.append((request.url.host, request.headers["Last-Event-ID"]))
+        if len(attempts) <= 2:
+            return httpx.Response(503, headers={"Retry-After": "1"})
+        if len(attempts) == 3:
+            return httpx.Response(200, stream=Interrupted())
+        assert len(attempts) == 4
+        # A resuming server may replay the last durable decision.
+        return httpx.Response(200, text=fx["rawStream"])
+
+    events = invoke(
+        handler,
+        lambda c: _collect_approvals(c, ha=True, max_reconnects=3, reconnect_delay=0.1),
+        failover_budget=0.6,
+    )
+    assert [event.seq for event in events] == [1, 2]
+    assert attempts == [("a.local", "0"), ("b.local", "0"), ("a.local", "0"), ("b.local", "1")]
+    assert sleeps == [0.5, 0.1]
 
 
 def test_election_immediate_seed_switch(election_client) -> None:
@@ -1001,6 +1076,10 @@ def test_private_ca_https_wss_and_async_download(tmp_path: Path, monkeypatch: py
                     session.write("live")
                     assert session.read() == b"STDIN:live"
                 assert client.active_base_url == healthy
+                with client.open_port_forward(fx["capsuleId"], 8080) as tunnel:
+                    assert tunnel.read().endswith(b"/port-forward?port=8080")
+                    tunnel.write(b"\x00\xff")
+                    assert tunnel.read() == b"STDIN:\x00\xff"
 
             for options in [
                 {"ca_cert_pem": pem.read_text(encoding="ascii")},
@@ -1041,6 +1120,10 @@ def test_private_ca_https_wss_and_async_download(tmp_path: Path, monkeypatch: py
                             snapshot["sha256"], len(payload)
                         )
                         assert target.read_bytes() == payload
+                        async with await client.open_port_forward(fx["capsuleId"], 8080) as tunnel:
+                            assert (await tunnel.aread()).endswith(b"/port-forward?port=8080")
+                            await tunnel.awrite(b"\x00\xff")
+                            assert await tunnel.aread() == b"STDIN:\x00\xff"
 
             asyncio.run(run())
         finally:

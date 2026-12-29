@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from pydantic.alias_generators import to_camel
 
 
@@ -53,9 +53,16 @@ class CapsuleRecord(CamelModel):
     capsule_id: str
     namespace: str
     node_id: str
+    parent_id: Optional[str] = None
+    branch_label: Optional[str] = Field(default=None, alias="branchLabel")
+    family_baseline_id: Optional[str] = None
+    generation: Optional[int] = None
+    current_generation_id: Optional[str] = None
     epoch: int
     lifecycle: str
     budget_pool_id: Optional[str] = None
+    created_at_ms: Optional[int] = None
+    updated_at_ms: Optional[int] = None
 
 
 class AcquireResponse(CamelModel):
@@ -75,6 +82,13 @@ class ForkRequestParams(CamelModel):
     label: Optional[str] = None
 
 
+class ForkManyRequestParams(CamelModel):
+    parent_id: str
+    count: int
+    timeout_ms: int
+    label: Optional[str] = None
+
+
 class ForkOutcome(CamelModel):
     fork_key: ForkKey
     status: str
@@ -82,11 +96,19 @@ class ForkOutcome(CamelModel):
     child_id: str
     budget_pool_id: Optional[str] = None
     decision_seq: int
-    child_lifecycle: str
+    child_lifecycle: Optional[str] = None
     parent_lifecycle: str
     ready: bool
     error_reason: Optional[str] = None
     node_timings_us: Any = None
+
+
+class ForkManyOutcome(CamelModel):
+    fork_key: ForkKey
+    parent_id: str
+    sealed_generation_id: str
+    budget_pool_id: str
+    children: list[ForkOutcome]
 
 
 class KaryonEventPayload(BaseModel):
@@ -125,6 +147,30 @@ class AgentJobSpec(CamelModel):
     protected_test_paths: list[str] = Field(default_factory=list)
 
 
+class CandidateTurn(CamelModel):
+    prompt: str
+    label: Optional[str] = None
+    driver: Optional[str] = None
+    model: Optional[str] = None
+    args: Optional[list[str]] = None
+
+
+class CandidateVerification(CamelModel):
+    candidate_index: int
+    candidate_capsule_id: str
+    verifier_capsule_id: str
+    exit_code: int
+    passed: bool
+    stdout: str
+    stderr: str
+    tamper_attempts: list[str | dict[str, Any]] = Field(default_factory=list)
+    mounted_ro_verified: bool
+    label: Optional[str] = None
+    score: Optional[float] = None
+    metrics: dict[str, float] = Field(default_factory=dict)
+    spent_micro_usd: int = 0
+
+
 class SubmitJobRequest(CamelModel):
     name: Optional[str] = None
     spec: AgentJobSpec
@@ -132,19 +178,28 @@ class SubmitJobRequest(CamelModel):
     shared_budget_micro_usd: int = 5_000_000
     parent_capsule_id: Optional[str] = None
     baseline_workspace_dir: Optional[str] = None
+    template: Optional[CapsuleSpec | dict[str, Any]] = None
+    baseline_files: dict[str, str] = Field(default_factory=dict)
+    candidate_turns: list[CandidateTurn] = Field(default_factory=list)
 
 
 class JobRunRecord(CamelModel):
     job_id: str
     namespace: str
+    revision: int = 0
     name: Optional[str] = None
     status: str
     budget_pool_id: str
     spec: AgentJobSpec
     candidate_count: int
     candidate_capsule_ids: list[str] = Field(default_factory=list)
+    verifications: list[CandidateVerification] = Field(default_factory=list)
     winning_candidate_index: Optional[int] = None
+    winner_archive: Optional[dict[str, Any]] = None
     winner_files: dict[str, str] = Field(default_factory=dict)
+    created_at_ms: Optional[int] = None
+    updated_at_ms: Optional[int] = None
+    execution: dict[str, Any] = Field(default_factory=dict)
 
 
 class JobEvent(CamelModel):
@@ -161,6 +216,18 @@ class JobArchiveResponse(CamelModel):
     workspace_digest: str
     diff: dict[str, Any]
     files: dict[str, str]
+
+
+class ApprovalEvent(CamelModel):
+    seq: int
+    approval_id: str
+    capsule_id: str
+    namespace: str
+    capability_id: str
+    kind: str
+    status: str
+    detail: JsonValue
+    timestamp_ms: int
 
 
 class ApprovalRequest(CamelModel):
@@ -191,10 +258,46 @@ class CapabilityGrant(CamelModel):
     revoked: bool = False
 
 
-class BudgetPoolState(CamelModel):
+class BudgetPoolSpec(CamelModel):
     pool_id: str
     namespace: str
     max_cost_micro_usd: int
+    pricing_version: str
+
+
+class BudgetPoolState(BudgetPoolSpec):
     spent_micro_usd: int
     held_micro_usd: int
-    pricing_version: str
+    available_micro_usd: Optional[int] = None
+    pending_unknown_micro_usd: Optional[int] = None
+    pending_unknown_spends: list[dict[str, Any]] = Field(default_factory=list)
+    active_slices: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AuditChainCheckpoint(CamelModel):
+    archived_through_seq: int
+    checkpoint_hash: str
+    archived_at_ms: int
+    archive_cutpoint_id: Optional[str] = None
+
+
+class GovernanceAuditEvent(CamelModel):
+    seq: int
+    timestamp_ms: int
+    namespace: str
+    capsule_id: Optional[str] = None
+    actor: str
+    kind: str
+    traceparent: Optional[str] = None
+    subject_fingerprint: Optional[str] = None
+    detail: JsonValue
+    prev_hash: str
+    entry_hash: str
+
+
+class AuditListResponse(CamelModel):
+    events: list[GovernanceAuditEvent]
+    checkpoint: Optional[AuditChainCheckpoint] = None
+    chain_valid: bool
+    head_hash: Optional[str] = None
+    chain_error: Optional[str] = None

@@ -430,6 +430,7 @@ impl ControlService {
                     .fetch_add(1, Ordering::Relaxed);
             }
             CommandOutput::ApprovalApproved { .. }
+            | CommandOutput::ApprovalDenied { .. }
             | CommandOutput::GrantIssued { .. }
             | CommandOutput::GrantRevoked { .. }
             | CommandOutput::ApiKeyCreated { .. }
@@ -2021,19 +2022,31 @@ impl ControlService {
         fork_key: ForkKey,
         params: ForkRequestParams,
     ) -> Result<ForkOutcome, ControlError> {
+        params
+            .validate_label()
+            .map_err(|e| ControlError::BadRequest(e.into()))?;
         let params_digest = params.canonical_digest();
         let preallocated_child_id =
             CapsuleId::new(format!("cap_{}", uuid::Uuid::new_v4().simple()));
 
-        let enq = self
-            .propose(ControlCommand::EnqueueFork {
+        let intent = match params.label {
+            Some(label) => ControlCommand::CommitForkIntent {
                 fork_key: fork_key.clone(),
                 parent_id: params.parent_id.clone(),
                 params_digest,
                 preallocated_child_id,
                 timeout_ms: params.timeout_ms,
-            })
-            .await?;
+                branch_label: Some(label),
+            },
+            None => ControlCommand::EnqueueFork {
+                fork_key: fork_key.clone(),
+                parent_id: params.parent_id.clone(),
+                params_digest,
+                preallocated_child_id,
+                timeout_ms: params.timeout_ms,
+            },
+        };
+        let enq = self.propose(intent).await?;
 
         let CommandOutput::ForkEnqueued {
             outcome,
@@ -2366,6 +2379,14 @@ impl ControlService {
         frame: NodeToControlFrame,
     ) {
         match frame {
+            NodeToControlFrame::ParkApproval { approval } => {
+                if let Err(error) = self
+                    .park_node_approval(node_id, lease_epoch, *approval)
+                    .await
+                {
+                    tracing::warn!(%node_id, %error, "Node approval was not parked");
+                }
+            }
             NodeToControlFrame::RequestCapsuleDiskRecovery { recovery } => {
                 let result = self.resolve_frozen_workloads(node_id, &recovery).await;
                 match result {
@@ -3009,6 +3030,9 @@ impl ControlService {
         params: ForkManyRequestParams,
         job: Option<(&str, u64)>,
     ) -> Result<ForkManyOutcome, ControlError> {
+        params
+            .validate_label()
+            .map_err(|e| ControlError::BadRequest(e.into()))?;
         if params.count == 0 || params.count > 64 {
             return Err(ControlError::BadRequest(format!(
                 "fork-many count must be in 1..=64, got {}",
@@ -3156,6 +3180,12 @@ impl ControlService {
                     digest: params_digest,
                     receipt,
                 }),
+            },
+            None if params.label.is_some() => ControlCommand::CommitForkManyWithLabel {
+                fork_key: fork_key.clone(),
+                params_digest,
+                receipt,
+                branch_label: params.label,
             },
             None => ControlCommand::CommitForkMany {
                 fork_key: fork_key.clone(),
@@ -3599,6 +3629,66 @@ impl ControlService {
             self.flush_grants(&node_id).await;
         }
         Ok(())
+    }
+
+    async fn park_node_approval(
+        &self,
+        node_id: &NodeId,
+        lease_epoch: Epoch,
+        request: ApprovalRequest,
+    ) -> Result<(), ControlError> {
+        if request.status != karyon_schema::ApprovalStatus::Pending
+            || request.approval_id.is_empty()
+        {
+            return Err(ControlError::BadRequest("invalid pending approval".into()));
+        }
+        // A follower may still have the previous gateway's lease in its local projection.
+        if let Some(raft) = &self.raft {
+            raft.sync_linearizable_read().await?;
+        }
+        let capsule = self.verify_capsule_namespace(&request.capsule_id, &request.namespace)?;
+        if capsule.node_id != *node_id || self.engine.get_node_epoch(node_id)? != lease_epoch {
+            return Err(ControlError::Forbidden(
+                "approval from a non-owning Node or stale lease".into(),
+            ));
+        }
+        // Reconnecting Nodes replay pending requests with the original id. Never reopen
+        // a decided request, or accept a collision as an update to its scope.
+        match self
+            .workloads()
+            .get_approval(&request.approval_id, &request.namespace)
+        {
+            Ok(previous) => {
+                let old = previous.request;
+                if old.capsule_id == request.capsule_id
+                    && old.capability_id == request.capability_id
+                    && old.scope == request.scope
+                {
+                    return Ok(());
+                }
+                return Err(ControlError::Conflict("approval id already in use".into()));
+            }
+            Err(ControlError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        match self
+            .propose(ControlCommand::ParkApproval {
+                approval_id: request.approval_id,
+                capsule_id: request.capsule_id,
+                namespace: request.namespace,
+                capability_id: request.capability_id,
+                scope: request.scope,
+                job_id: None,
+            })
+            .await
+        {
+            // A concurrent retry or release can still win the race at apply time.
+            Ok(CommandOutput::ApprovalParked { .. }) | Err(ControlError::Conflict(_)) => Ok(()),
+            Err(error) => Err(error),
+            _ => Err(ControlError::InvalidState(
+                "unexpected park approval output".into(),
+            )),
+        }
     }
 
     pub async fn park_approval(
