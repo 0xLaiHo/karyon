@@ -56,6 +56,68 @@ impl SliceAuthority for LocalOnlyAuthority {
 }
 
 #[tokio::test]
+async fn broker_shutdown_releases_listener_quota_references()
+-> Result<(), Box<dyn std::error::Error>> {
+    use karyon_broker::{
+        BrokerProxyConfig, BrokerProxyServer, CapsuleBrokerRegistry, CapsuleTokenSigner,
+        ControlBudgetClient, Vault,
+    };
+
+    let dir = TempDir::new()?;
+    let quota = QuotaSliceManager::open(
+        NodeId::new("node-1"),
+        Arc::new(LocalOnlyAuthority),
+        Arc::new(SqliteSliceJournal::open(
+            &dir.path().join("node-journal.sqlite"),
+        )?),
+        QuotaSliceConfig::default(),
+    )?;
+    let registry = Arc::new(CapsuleBrokerRegistry::new(
+        CapsuleTokenSigner::generate(),
+        dir.path().join("run"),
+    )?);
+    let proxy = Arc::new(
+        BrokerProxyServer::new(
+            registry.clone(),
+            Arc::new(Vault::open(
+                &dir.path().join("vault.sqlite"),
+                Vault::generate_master_key(),
+            )?),
+            ControlBudgetClient::new(Arc::new(quota.clone())),
+            BrokerProxyConfig::default_multi_upstream(),
+        )?
+        .with_slice_manager(quota.clone()),
+    );
+    registry.attach_proxy(&proxy)?;
+    let baseline = Arc::strong_count(&quota);
+    proxy.start_transparent_tcp("127.0.0.1:0".parse()?).await?;
+    let transparent = Arc::strong_count(&quota);
+    assert!(transparent > baseline);
+
+    let id = CapsuleId::new("cap-1");
+    registry
+        .stage_capsule_origin(
+            id.clone(),
+            Namespace::new("team"),
+            BudgetPoolId::new("pool"),
+            Epoch(1),
+            true,
+        )
+        .await?;
+    let before_tcp = Arc::strong_count(&quota);
+    #[cfg(unix)]
+    assert!(before_tcp > transparent);
+    proxy.spawn_capsule_listener(id.clone()).await?;
+    assert!(Arc::strong_count(&quota) > before_tcp);
+
+    // On the current-thread runtime, aborting without awaiting leaves the routers alive.
+    proxy.shutdown().await;
+    assert_eq!(Arc::strong_count(&quota), baseline);
+    assert_eq!(proxy.listener_addr(&id).await, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_slice_journal_json_reloads_and_preserves_idempotent_replay()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;

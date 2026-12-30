@@ -907,13 +907,14 @@ impl BrokerProxyServer {
 
         let app = Self::bound_router(state);
 
+        let mut map = self.listeners.write().await;
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-
-        let mut map = self.listeners.write().await;
-        if let Some(old) = map.insert(capsule_id, BoundProxyListener { addr, task }) {
-            old.task.abort();
+        let old = map.insert(capsule_id, BoundProxyListener { addr, task });
+        drop(map);
+        if let Some(old) = old {
+            Self::stop_listeners(&mut [old.task]).await;
         }
         Ok(addr)
     }
@@ -943,6 +944,7 @@ impl BrokerProxyServer {
 
         let app = Self::proxy_router(state, post(handle_transparent_llm_proxy));
 
+        let mut slot = self.transparent_listener.write().await;
         let task = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -950,10 +952,10 @@ impl BrokerProxyServer {
             )
             .await;
         });
-
-        let mut slot = self.transparent_listener.write().await;
-        if let Some(old) = slot.replace(BoundProxyListener { addr, task }) {
-            old.task.abort();
+        let old = slot.replace(BoundProxyListener { addr, task });
+        drop(slot);
+        if let Some(old) = old {
+            Self::stop_listeners(&mut [old.task]).await;
         }
         Ok(addr)
     }
@@ -963,12 +965,39 @@ impl BrokerProxyServer {
     }
 
     pub async fn stop_capsule_listener(&self, capsule_id: &CapsuleId) {
+        let mut tasks = Vec::new();
         #[cfg(unix)]
         if let Some(task) = self.unix_listeners.write().await.remove(capsule_id) {
-            task.abort();
+            tasks.push(task);
         }
         if let Some(l) = self.listeners.write().await.remove(capsule_id) {
-            l.task.abort();
+            tasks.push(l.task);
+        }
+        Self::stop_listeners(&mut tasks).await;
+    }
+
+    /// Wait for every listener to release its router and quota journal references.
+    pub async fn shutdown(&self) {
+        let mut tasks = Vec::new();
+        #[cfg(unix)]
+        for (_, task) in self.unix_listeners.write().await.drain() {
+            tasks.push(task);
+        }
+        for (_, listener) in self.listeners.write().await.drain() {
+            tasks.push(listener.task);
+        }
+        if let Some(l) = self.transparent_listener.write().await.take() {
+            tasks.push(l.task);
+        }
+        Self::stop_listeners(&mut tasks).await;
+    }
+
+    async fn stop_listeners(tasks: &mut [JoinHandle<()>]) {
+        for task in tasks.iter() {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
         }
     }
 }

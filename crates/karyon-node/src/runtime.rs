@@ -18,7 +18,7 @@ pub use karyon_substrate::ResidentNetwork;
 use std::{
     collections::{HashSet, VecDeque},
     path::Path,
-    sync::Mutex as StdMutex,
+    sync::{Condvar, Mutex as StdMutex},
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -299,12 +299,20 @@ pub(super) struct NodeRuntime {
     networks: Arc<Mutex<HashMap<CapsuleId, Arc<NetworkBinding>>>>,
     pub slices: Arc<SliceClient>,
     quota: Arc<QuotaSliceManager>,
-    _broker: Arc<BrokerProxyServer>,
+    broker: Arc<BrokerProxyServer>,
+    workers: Mutex<RuntimeWorkers>,
     pub fencer: NodeLeaseFencer,
     state: StdMutex<LeaseState>,
     lease_update: Mutex<()>,
     maintenance: Mutex<Option<karyon_schema::WarmPoolDirective>>,
     connection: Arc<ApprovalBridge>,
+}
+
+#[derive(Default)]
+struct RuntimeWorkers {
+    tasks: tokio::task::JoinSet<()>,
+    fencer_stop: Arc<(StdMutex<bool>, Condvar)>,
+    fencer_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -320,6 +328,20 @@ impl NodeRuntime {
         self.quota.set_online(connection.is_some());
         self.slices.connect(connection.clone());
         self.connection.connect(connection);
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.connect(None);
+        self.broker.shutdown().await;
+        let mut workers = self.workers.lock().await;
+        workers.tasks.shutdown().await;
+
+        let (stop, wake) = &*workers.fencer_stop;
+        *stop.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake.notify_one();
+        if let Some(thread) = workers.fencer_thread.take() {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
     }
 
     pub(super) fn grant_synced(&self, grant: &CapabilityGrant) {
@@ -460,7 +482,8 @@ impl KaryonNode {
                 ),
                 quota,
                 slices,
-                _broker: proxy,
+                broker: proxy,
+                workers: Mutex::default(),
                 state: StdMutex::new(LeaseState::default()),
                 lease_update: Mutex::new(()),
                 maintenance: Mutex::new(None),
@@ -492,19 +515,32 @@ impl KaryonNode {
         }
         *self.watermarks.lock().unwrap_or_else(|e| e.into_inner()) = WatermarkMonitor::production();
 
+        let mut workers = rt.workers.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("Node is shutting down").into());
+        }
         let weak = Arc::downgrade(self);
         let handle = tokio::runtime::Handle::current();
-        std::thread::Builder::new()
+        let fencer_stop = workers.fencer_stop.clone();
+        let fencer_thread = std::thread::Builder::new()
             .name("karyon-lease-fencer".into())
             .spawn(move || {
+                let (stop, wake) = &*fencer_stop;
                 while let Some(node) = weak.upgrade() {
                     handle.block_on(node.poll_runtime_fence());
                     drop(node);
-                    std::thread::sleep(Duration::from_millis(250));
+                    let stopped = stop.lock().unwrap_or_else(|e| e.into_inner());
+                    let (stopped, _) = wake
+                        .wait_timeout_while(stopped, Duration::from_millis(250), |stop| !*stop)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *stopped {
+                        break;
+                    }
                 }
             })?;
+        workers.fencer_thread = Some(fencer_thread);
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        workers.tasks.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -516,7 +552,7 @@ impl KaryonNode {
             }
         });
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        workers.tasks.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(node) = weak.upgrade() else { break };
@@ -1219,6 +1255,58 @@ impl KaryonNode {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graceful_shutdown_joins_workers_and_truncates_node_wal() -> Result<(), NodeError> {
+    use karyon_broker::CapsuleTokenSigner;
+    use karyon_oci::{CasImageStore, CountingFakeRegistry};
+    use karyon_substrate::FakeMemorySubstrate;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let wal = root.join("node-journal.sqlite-wal");
+    let images = Arc::new(CasImageStore::new(
+        root.join("cas"),
+        1 << 20,
+        vec![],
+        Arc::new(CountingFakeRegistry::empty()),
+    )?);
+    for cycle in 1..=10 {
+        let journal = Arc::new(NodeOperationalJournal::open(
+            &root.join("node-journal.sqlite"),
+        )?);
+        let node = KaryonNode::new(
+            NodeId::new("shutdown-test"),
+            root.join("runtime"),
+            Arc::new(FakeMemorySubstrate::new(
+                root.join("substrate"),
+                journal.clone(),
+            )?),
+            images.clone(),
+            journal,
+            Arc::new(CapsuleBrokerRegistry::new(
+                CapsuleTokenSigner::generate(),
+                root.join("run/capsules"),
+            )?),
+            KaryonNode::production_hub(root)?,
+            None,
+        )?;
+        node.start_runtime(root, [7; 32]).await?;
+        node.journal().save_runtime_lease(Epoch(cycle), 0)?;
+        assert!(wal.metadata()?.len() > 0);
+
+        node.graceful_shutdown().await;
+        assert_eq!(Arc::strong_count(&node), 1);
+        assert_eq!(Arc::weak_count(&node), 0, "runtime workers still alive");
+        drop(node);
+        match wal.metadata() {
+            Ok(meta) => assert_eq!(meta.len(), 0, "uncheckpointed WAL on cycle {cycle}"),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

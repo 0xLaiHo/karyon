@@ -97,6 +97,15 @@ pub struct NodeOperationalJournal {
     conn: Mutex<Connection>,
 }
 
+impl Drop for NodeOperationalJournal {
+    fn drop(&mut self) {
+        let conn = self.conn.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Try before SQLite's implicit close, without waiting on other readers.
+        let _ = conn.busy_timeout(std::time::Duration::ZERO);
+        let _ = Self::truncate_wal(conn);
+    }
+}
+
 impl NodeOperationalJournal {
     pub fn open(sqlite_path: &Path) -> Result<Self, SubstrateError> {
         if let Some(parent) = sqlite_path.parent() {
@@ -259,6 +268,19 @@ impl NodeOperationalJournal {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Checkpoint the journal and report if another connection prevented truncation.
+    pub fn checkpoint_truncate(&self) -> Result<(), SubstrateError> {
+        Self::truncate_wal(&self.conn.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn truncate_wal(conn: &Connection) -> Result<(), SubstrateError> {
+        let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get(0))?;
+        if busy {
+            return Err(SubstrateError::Journal("WAL checkpoint busy".into()));
+        }
+        Ok(())
     }
 
     pub(crate) fn begin_overlay_cut(&self, parent: &CapsuleId, cut: &PendingOverlayCut) -> Result<(), SubstrateError> {
@@ -1744,4 +1766,24 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[test]
+fn explicit_checkpoint_and_drop_truncate_wal_with_an_idle_peer() -> Result<(), SubstrateError> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("node-journal.sqlite");
+    let wal = dir.path().join("node-journal.sqlite-wal");
+    let journal = NodeOperationalJournal::open(&db)?;
+    // Keep SQLite's automatic last-connection cleanup from masking a missing checkpoint.
+    let peer = NodeOperationalJournal::open(&db)?;
+    assert!(wal.metadata()?.len() > 0);
+    journal.checkpoint_truncate()?;
+    assert_eq!(wal.metadata()?.len(), 0);
+
+    journal.save_runtime_lease(Epoch(1), 42)?;
+    assert!(wal.metadata()?.len() > 0);
+    drop(journal);
+    assert_eq!(wal.metadata()?.len(), 0);
+    assert_eq!(peer.runtime_lease()?, Some((Epoch(1), 42)));
+    Ok(())
 }

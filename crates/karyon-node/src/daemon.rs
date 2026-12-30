@@ -137,6 +137,8 @@ impl Drop for ControlConnectionGuard {
 /// Core Karyon Node daemon driving `Substrate`, `NodeOperationalJournal`, `CapsuleShim`,
 /// per-Capsule `Broker`/`Hub` origins, and the Control-authoritative Fork protocol (ADR-0013).
 pub struct KaryonNode {
+    // Fields drop in declaration order. Keep runtime before substrate and journal so
+    // its SqliteSliceJournal closes before the last NodeOperationalJournal owner drops.
     runtime: std::sync::OnceLock<NodeRuntime>,
     control_connected: AtomicBool,
     shutting_down: AtomicBool,
@@ -285,6 +287,9 @@ impl KaryonNode {
             tokio::time::timeout(Duration::from_secs(1), self.capsule_updates.write()).await;
         self.detaching_shims.store(true, Ordering::SeqCst);
         self.stop_for_restart().await;
+        if let Some(rt) = self.runtime.get() {
+            rt.shutdown().await;
+        }
     }
 
     pub fn set_event_ring_capacity(&self, capacity: usize) {
