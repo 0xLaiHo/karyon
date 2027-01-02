@@ -3,6 +3,7 @@ use crate::budget::{BudgetError, ControlBudgetClient};
 use crate::origin::CapsuleBrokerRegistry;
 use crate::quota_slice::{LocalOpDispatchState, QuotaSliceManager, find_slice_manager_for_op};
 use crate::redact::scrub_string;
+use crate::upstream_proxy::{HostProxies, UpstreamClients};
 use crate::vault::Vault;
 use axum::Router;
 use axum::body::Body;
@@ -769,7 +770,7 @@ pub struct BrokerProxyServer {
     vault: Arc<Vault>,
     budget: ControlBudgetClient,
     config: Arc<BrokerProxyConfig>,
-    http_client: reqwest::Client,
+    http_client: Arc<UpstreamClients>,
     dispatches: OpDispatchMap,
     slice_manager: Option<Arc<QuotaSliceManager>>,
     listeners: RwLock<HashMap<CapsuleId, BoundProxyListener>>,
@@ -785,7 +786,7 @@ struct CapsuleListenerState {
     vault: Arc<Vault>,
     budget: ControlBudgetClient,
     config: Arc<BrokerProxyConfig>,
-    http_client: reqwest::Client,
+    http_client: Arc<UpstreamClients>,
     dispatches: OpDispatchMap,
     slice_manager: Option<Arc<QuotaSliceManager>>,
 }
@@ -797,11 +798,7 @@ impl BrokerProxyServer {
         budget: ControlBudgetClient,
         config: BrokerProxyConfig,
     ) -> Result<Self, BrokerError> {
-        let http_client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| BrokerError::Upstream(format!("build upstream client: {e}")))?;
+        let http_client = Arc::new(UpstreamClients::new(HostProxies::from_env())?);
         Ok(Self {
             registry,
             vault,
@@ -1143,6 +1140,12 @@ async fn handle_llm_proxy_for_origin(
             &format!("unsupported proxy path '{path}'"),
         );
     };
+    // Claude Code uses this exact query. Keep route lookup path-only and never
+    // copy arbitrary guest query parameters to the upstream or dispatch ledger.
+    let query_suffix = match (path.as_str(), req.uri().query()) {
+        ("/v1/messages", Some("beta=true")) => "?beta=true",
+        _ => "",
+    };
 
     // 3. Read request body and inspect model / streaming / conservative reservation
     let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
@@ -1208,6 +1211,7 @@ async fn handle_llm_proxy_for_origin(
     // request payload SHA-256 verification so replays NEVER double-dispatch to upstream.
     let mut hasher = Sha256::new();
     hasher.update(path.as_bytes());
+    hasher.update(query_suffix.as_bytes());
     hasher.update([0u8]);
     hasher.update(&body_bytes);
     let request_digest: [u8; 32] = hasher.finalize().into();
@@ -1417,7 +1421,8 @@ async fn handle_llm_proxy_for_origin(
         "broker dispatching upstream LLM request with vaulted credential"
     );
 
-    let upstream_url = join_upstream_url(&route.upstream_base_url, &forwarded_path);
+    let mut upstream_url = join_upstream_url(&route.upstream_base_url, &forwarded_path);
+    upstream_url.push_str(query_suffix);
     let mut protocol_headers = HeaderMap::new();
     for name in [
         "anthropic-version",
@@ -1451,6 +1456,8 @@ async fn handle_llm_proxy_for_origin(
     }
     let mut outbound = state
         .http_client
+        .for_url(&upstream_url)
+        .await
         .post(&upstream_url)
         .headers(protocol_headers)
         .header("content-type", "application/json")

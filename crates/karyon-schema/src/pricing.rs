@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use utoipa::ToSchema;
 
-#[derive(Serialize, Deserialize, JsonSchema, ToSchema, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(
+    Serialize, Deserialize, JsonSchema, ToSchema, Clone, Copy, Debug, PartialEq, Eq, Default,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
     pub input_tokens: u64,
@@ -64,6 +66,46 @@ impl PricingCatalog {
                 output_usd_per_million: 10.0,
             },
         );
+        models.insert(
+            "gpt-6.2-sol".to_owned(),
+            ModelPrice {
+                input_usd_per_million: 2.0,
+                cached_input_usd_per_million: 0.1,
+                output_usd_per_million: 10.0,
+            },
+        );
+        models.insert(
+            "gpt-6.3-astra".to_owned(),
+            ModelPrice {
+                input_usd_per_million: 5.0,
+                cached_input_usd_per_million: 0.5,
+                output_usd_per_million: 25.0,
+            },
+        );
+        models.insert(
+            "deepseek-v4-flash".to_owned(),
+            ModelPrice {
+                input_usd_per_million: 0.3,
+                cached_input_usd_per_million: 0.03,
+                output_usd_per_million: 1.2,
+            },
+        );
+        models.insert(
+            "deepseek-chat".to_owned(),
+            ModelPrice {
+                input_usd_per_million: 0.28,
+                cached_input_usd_per_million: 0.028,
+                output_usd_per_million: 0.42,
+            },
+        );
+        models.insert(
+            "deepseek-reasoner".to_owned(),
+            ModelPrice {
+                input_usd_per_million: 0.55,
+                cached_input_usd_per_million: 0.14,
+                output_usd_per_million: 2.19,
+            },
+        );
         Self {
             version: "2026-11-v1".to_owned(),
             models,
@@ -90,6 +132,29 @@ impl PricingCatalog {
             0
         } else {
             (usd * 1_000_000.0).ceil() as u64
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_catalog_prices_openai_and_deepseek_models() {
+        let catalog = PricingCatalog::default_catalog();
+        assert_eq!(catalog.version, "2026-11-v1");
+        let usage = TokenUsage::new(1_000_000, 100_000, 128_000);
+        for (model, expected) in [
+            ("gpt-6.2-sol", 3.29),
+            ("gpt-6.3-astra", 8.25),
+            ("deepseek-v4-flash", 0.4566),
+            ("deepseek-chat", 0.33656),
+            ("deepseek-reasoner", 0.84432),
+            ("unknown-model", 7.61),
+        ] {
+            let actual = catalog.estimate_usd(model, &usage);
+            assert!((actual - expected).abs() < 1e-9, "{model}: {actual}");
         }
     }
 }

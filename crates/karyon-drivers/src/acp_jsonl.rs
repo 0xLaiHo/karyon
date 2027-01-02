@@ -59,10 +59,7 @@ impl AcpJsonlDriver {
                 let (sid, psid) = if loaded.owner_capsule_id == ctx.capsule_id.0 {
                     (loaded.session_id, loaded.parent_session_id)
                 } else {
-                    (
-                        format!("acp_{}", ctx.capsule_id.0),
-                        Some(loaded.session_id),
-                    )
+                    (format!("acp_{}", ctx.capsule_id.0), Some(loaded.session_id))
                 };
                 let ckpt = DriverCheckpoint {
                     driver_name: ACP_DRIVER_NAME.to_owned(),
@@ -150,7 +147,10 @@ impl AcpJsonlDriver {
             turns: inner.turns.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&doc)?;
-        write_atomic_synced(&self.home_dir.join(".karyon-state/acp-session.json"), &bytes)?;
+        write_atomic_synced(
+            &self.home_dir.join(".karyon-state/acp-session.json"),
+            &bytes,
+        )?;
 
         inner.last_valid_checkpoint = Some(DriverCheckpoint {
             driver_name: ACP_DRIVER_NAME.to_owned(),
@@ -216,25 +216,48 @@ impl AcpJsonlDriver {
     }
 }
 
-/// Extracts an emitted session identifier from a JSONL driver output line (supporting Claude
-/// `stream-json`, Codex/OpenCode JSONL `session_id`/`sessionId`/`thread_id`, and ACP `checkpoint`).
+/// Extract session IDs even from events that produce no output, such as OpenCode's step_start.
 pub fn extract_session_id_from_line(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() || !trimmed.starts_with('{') {
         return None;
     }
     let val: Value = serde_json::from_str(trimmed).ok()?;
-    val.get("session_id")
-        .or_else(|| val.get("sessionId"))
-        .or_else(|| val.get("thread_id"))
-        .or_else(|| val.get("session").and_then(|s| s.get("id")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    session_id(&val).map(str::to_owned)
 }
 
-/// Parses one ACP / Claude `stream-json` / Codex JSONL stdout line into normalized `KaryonAgentEvent` items.
+fn session_id(val: &Value) -> Option<&str> {
+    val["session_id"]
+        .as_str()
+        .or_else(|| val["sessionId"].as_str())
+        .or_else(|| val["sessionID"].as_str())
+        .or_else(|| val["thread_id"].as_str())
+        .or_else(|| val["session"]["id"].as_str())
+        // Other events can have unrelated message or tool IDs.
+        .or_else(|| val["id"].as_str().filter(|_| val["type"] == "session"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn message_text(val: &Value) -> String {
+    val["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect()
+}
+
+fn output_text(text: String) -> Vec<KaryonAgentEvent> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![KaryonAgentEvent::OutputText { text }]
+    }
+}
+
+/// Normalize ACP, Claude stream-json, Codex, OpenCode and Pi JSONL events.
 pub fn parse_acp_jsonl_line(line: &str) -> Vec<KaryonAgentEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -247,6 +270,32 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<KaryonAgentEvent> {
         && let Some(kind) = val.get("type").and_then(Value::as_str)
     {
         match kind {
+            "turn.started" | "turn.completed" | "step_start" | "step_finish" | "agent_start"
+            | "turn_start" | "message_start" | "message_update" | "turn_end" | "agent_end"
+            | "agent_settled" => return Vec::new(),
+            "item.completed" => {
+                if val["item"]["type"] == "agent_message"
+                    && let Some(text) = val["item"]["text"].as_str()
+                {
+                    return output_text(text.to_owned());
+                }
+                return Vec::new();
+            }
+            "message_end" => {
+                let message = &val["message"];
+                if message["role"] != "assistant" {
+                    return Vec::new();
+                }
+                let text = message_text(&val);
+                // Pi can exit successfully with only an upstream API error in the final message.
+                if text.is_empty()
+                    && message["stopReason"] == "error"
+                    && let Some(err) = message["errorMessage"].as_str()
+                {
+                    return output_text(err.to_owned());
+                }
+                return output_text(text);
+            }
             "turn_started" => {
                 return vec![KaryonAgentEvent::TurnStarted {
                     turn_seq: val.get("turn_seq").and_then(Value::as_u64).unwrap_or(0),
@@ -258,17 +307,17 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<KaryonAgentEvent> {
                 }];
             }
             "text" | "assistant" | "output_text" | "result" => {
-                let text = val
-                    .get("text")
-                    .or_else(|| val.get("content"))
-                    .or_else(|| val.get("result"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if !text.is_empty() {
-                    return vec![KaryonAgentEvent::OutputText { text }];
-                }
-                return Vec::new();
+                let text = ["text", "content", "result"]
+                    .into_iter()
+                    .find_map(|key| val[key].as_str());
+                return match (kind, text) {
+                    (_, Some(text)) => output_text(text.to_owned()),
+                    ("assistant", None) => output_text(message_text(&val)),
+                    ("text", None) => {
+                        output_text(val["part"]["text"].as_str().unwrap_or_default().to_owned())
+                    }
+                    _ => Vec::new(),
+                };
             }
             "tool_error" => {
                 return vec![KaryonAgentEvent::ToolError {
@@ -331,20 +380,25 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<KaryonAgentEvent> {
                         .to_owned(),
                 }];
             }
-            "checkpoint" | "system" => {
-                if let Some(sid) = extract_session_id_from_line(trimmed) {
-                    return vec![KaryonAgentEvent::CheckpointSaved {
-                        turn_seq: val.get("turn_seq").and_then(Value::as_u64).unwrap_or(0),
-                        session_id: Some(sid),
-                    }];
+            "thread.started" | "session" | "checkpoint" | "system" => {
+                let sid = match kind {
+                    "thread.started" => val["thread_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    _ => session_id(&val),
+                };
+                if sid.is_none() && kind != "checkpoint" {
+                    return Vec::new();
                 }
-                if kind == "checkpoint" {
-                    return vec![KaryonAgentEvent::CheckpointSaved {
-                        turn_seq: val.get("turn_seq").and_then(Value::as_u64).unwrap_or(0),
-                        session_id: None,
-                    }];
-                }
-                return Vec::new();
+                let turn_seq = match kind {
+                    "thread.started" | "session" => 0,
+                    _ => val["turn_seq"].as_u64().unwrap_or(0),
+                };
+                return vec![KaryonAgentEvent::CheckpointSaved {
+                    turn_seq,
+                    session_id: sid.map(str::to_owned),
+                }];
             }
             _ => {}
         }
@@ -449,7 +503,10 @@ impl AgentDriver for AcpJsonlDriver {
                 turns: inner.turns.clone(),
             };
             let bytes = serde_json::to_vec_pretty(&doc)?;
-            write_atomic_synced(&self.home_dir.join(".karyon-state/acp-session.json"), &bytes)?;
+            write_atomic_synced(
+                &self.home_dir.join(".karyon-state/acp-session.json"),
+                &bytes,
+            )?;
 
             let ckpt = DriverCheckpoint {
                 driver_name: ACP_DRIVER_NAME.to_owned(),
@@ -531,4 +588,92 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_session_events_use_the_top_level_id() {
+        for line in [
+            r#"{"session_id":" sid "}"#,
+            r#"{"sessionId":"sid"}"#,
+            r#"{"sessionID":"sid"}"#,
+            r#"{"thread_id":"sid"}"#,
+            r#"{"session":{"id":"sid"}}"#,
+            r#"{"type":"session","id":"sid"}"#,
+        ] {
+            assert_eq!(extract_session_id_from_line(line).as_deref(), Some("sid"));
+        }
+        for line in [
+            r#"{"type":"session","id":" "}"#,
+            r#"{"type":"thread.started","id":"message"}"#,
+            r#"{"type":"agent_end","id":"agent","messages":[]}"#,
+            r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"prompt"}]}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","text":"log"}}"#,
+        ] {
+            assert_eq!(extract_session_id_from_line(line), None);
+            assert!(parse_acp_jsonl_line(line).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn pi_api_error_is_emitted_once_at_message_end() {
+        let error = "OpenAI API error (402): budget_exceeded";
+        let message = serde_json::json!({
+            "role": "assistant",
+            "content": [],
+            "stopReason": "error",
+            "errorMessage": error,
+        });
+        let end = serde_json::json!({"type": "message_end", "message": message});
+        assert_eq!(
+            parse_acp_jsonl_line(&end.to_string()),
+            [KaryonAgentEvent::OutputText { text: error.into() }]
+        );
+        for event in [
+            serde_json::json!({"type": "message_start", "message": message}),
+            serde_json::json!({"type": "turn_end", "message": message}),
+            serde_json::json!({"type": "agent_end", "messages": [message]}),
+        ] {
+            assert!(
+                parse_acp_jsonl_line(&event.to_string()).is_empty(),
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn pi_error_fallback_requires_an_empty_assistant_reply_and_an_error() {
+        for line in [
+            r#"{"type":"message_end","message":{"role":"user","content":[],"stopReason":"error","errorMessage":"oops"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop","errorMessage":"oops"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":""}}"#,
+        ] {
+            assert!(parse_acp_jsonl_line(line).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn text_blocks_skip_non_text_and_preserve_legacy_strings() {
+        for line in [
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"a b"}],"stopReason":"error","errorMessage":"oops"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"a "},{"type":"thinking","text":"x"},{"type":"text","text":"b"}]}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"a "},{"type":"toolCall","text":"x"},{"type":"text","text":"b"}]}}"#,
+            r#"{"type":"assistant","content":"a b","message":{"content":[{"type":"text","text":"other"}]}}"#,
+            r#"{"type":"text","text":"a b","part":{"text":"other"}}"#,
+            r#"{"type":"text","result":"a b"}"#,
+            r#"{"type":"result","result":"a b"}"#,
+            r#"{"type":"output_text","text":"a b"}"#,
+            r#"{"kind":"outputText","text":"a b"}"#,
+            "a b",
+        ] {
+            assert_eq!(
+                parse_acp_jsonl_line(line),
+                [KaryonAgentEvent::OutputText { text: "a b".into() }],
+                "{line}"
+            );
+        }
+    }
 }

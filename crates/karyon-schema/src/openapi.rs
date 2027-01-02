@@ -401,6 +401,9 @@ struct TurnRequestBody {
     prompt: String,
     write_file_path: Option<String>,
     write_file_content: Option<String>,
+    /// Control wait in milliseconds, clamped to 1,000–600,000. Defaults to
+    /// KARYON_TURN_TIMEOUT_MS or 300,000. Expiry does not cancel the node turn.
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Serialize, ToSchema)]

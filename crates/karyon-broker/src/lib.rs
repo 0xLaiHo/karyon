@@ -8,6 +8,7 @@ pub mod oauth;
 pub mod origin;
 pub mod quota_slice;
 pub mod redact;
+pub mod upstream_proxy;
 pub mod vault;
 
 pub use budget::{

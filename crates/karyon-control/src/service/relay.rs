@@ -242,6 +242,7 @@ impl ControlService {
         node: NodeId,
         epoch: Epoch,
         mut frame: ControlToNodeFrame,
+        requested_ms: Option<u64>,
     ) -> Result<NodeToControlFrame, ControlError> {
         let (sender, grant_lane) = self
             .nodes
@@ -259,7 +260,7 @@ impl ControlService {
             })
             .ok_or_else(|| ControlError::NodeUnavailable(node.0.clone()))?;
         let Some((lock, mut disconnected)) = grant_lane else {
-            return self.dispatch_local_rpc(&node, &sender, frame).await;
+            return self.dispatch_local_rpc(&node, &sender, frame, requested_ms).await;
         };
 
         // The hosting pump and other ingress servers may have delivered a newer
@@ -275,7 +276,7 @@ impl ControlService {
                     }
                     self.refresh_grant_for_delivery(grant)?;
                 }
-                self.dispatch_local_rpc(&node, &sender, frame).await
+                self.dispatch_local_rpc(&node, &sender, frame, None).await
             } => reply,
         }
     }
@@ -285,6 +286,7 @@ impl ControlService {
         node: &NodeId,
         sender: &tokio::sync::mpsc::UnboundedSender<ControlToNodeFrame>,
         frame: ControlToNodeFrame,
+        requested_ms: Option<u64>,
     ) -> Result<NodeToControlFrame, ControlError> {
         let key = match self.relay_call(&frame)? {
             RelayCall::OneWay => {
@@ -356,12 +358,13 @@ impl ControlService {
             map: self.peer_waiters.clone(),
             key,
         };
+        let timeout = self
+            .turn_timeout_for_frame(&frame, requested_ms)
+            .unwrap_or(self.rpc_timeout);
         sender
             .send(frame)
             .map_err(|_| ControlError::NodeUnavailable(node.0.clone()))?;
-        let reply = self
-            .await_rpc_with_timeout(rx, "peer Node operation")
-            .await?;
+        let reply = Self::await_rpc_for(rx, "peer Node operation", timeout).await?;
         if let NodeToControlFrame::GcCompleted { evidence } = &reply {
             self.confirm_node_gc(node, evidence).await?;
         }
@@ -372,6 +375,7 @@ impl ControlService {
         &self,
         node: &NodeId,
         frame: ControlToNodeFrame,
+        turn_timeout: Option<Duration>,
     ) -> Result<(), ControlError> {
         let g = self
             .remote_gateway(node)
@@ -401,6 +405,13 @@ impl ControlService {
                 });
             }
             RelayCall::Rpc { key, waiters } => {
+                // Both the peer HTTP client and the hosting server default to 30s.
+                let request = match turn_timeout {
+                    Some(timeout) => request
+                        .timeout(timeout)
+                        .header(TURN_TIMEOUT_HEADER, timeout.as_millis().to_string()),
+                    None => request,
+                };
                 let waiters = waiters.clone();
                 tokio::spawn(async move {
                     let reply = peer_reply(request).await;

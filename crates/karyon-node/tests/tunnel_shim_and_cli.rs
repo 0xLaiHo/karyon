@@ -320,6 +320,10 @@ async fn public_api_retains_committed_child_after_parent_release_and_restart() {
         .error_for_status()
         .expect("200");
 
+    // This zero-turn fork uses an in-process shim. Stop its listener as a real
+    // process exit would, so recovery must reopen the child from the journal.
+    node1.loop_task.abort();
+    node1.node.stop_for_restart().await;
     drop(node1);
     drop(server1);
     tokio::time::sleep(Duration::from_millis(50)).await;

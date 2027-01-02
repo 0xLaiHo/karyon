@@ -2,7 +2,8 @@ use karyon_broker::CapsuleTokenSigner;
 use karyon_control::job_store::JobMutation;
 use karyon_control::raft::snapshot::SnapshotDiskStore;
 use karyon_control::raft::{
-    KaryonRaftTypeConfig, RaftBatchRequest, SqliteRaftStateMachine, TimestampedCommand,
+    FileRaftLogStore, KaryonRaftTypeConfig, RaftBatchRequest, SqliteRaftStateMachine,
+    TimestampedCommand,
 };
 use karyon_control::recovery::{BackupCutpointManifest, restore_backup_cutpoint_to_state_dir};
 use karyon_control::{
@@ -14,8 +15,10 @@ use karyon_schema::{
     AgentJobSpec, BudgetPoolId, BudgetPoolSpec, BudgetReservationRequest, BudgetSettlementRequest,
     CapsuleId, Epoch, Namespace, NodeId, OperationId, PricingCatalog, SystemClock,
 };
-use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
-use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+use openraft::storage::{
+    RaftLogReader, RaftLogStorage, RaftLogStorageExt, RaftSnapshotBuilder, RaftStateMachine,
+};
+use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Vote};
 use reqwest::{Client, StatusCode};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -820,8 +823,8 @@ fn cas_location(digest: &str) -> ControlCommand {
     }
 }
 
-fn job_commands() -> [ControlCommand; 2] {
-    let mut job = JobRunRecord {
+fn job_record() -> JobRunRecord {
+    JobRunRecord {
         revision: 0,
         execution: Default::default(),
         job_id: "fixture-job".into(),
@@ -841,7 +844,56 @@ fn job_commands() -> [ControlCommand; 2] {
         winner_files: Default::default(),
         created_at_ms: 0,
         updated_at_ms: 0,
-    };
+    }
+}
+
+fn job_with_candidate_errors() -> ControlCommand {
+    let mut job = job_record();
+    job.status = JobRunStatus::Verifying;
+    job.candidate_count = 4;
+    job.candidate_capsule_ids = (0..4)
+        .map(|i| CapsuleId::new(format!("candidate-{i}")))
+        .collect();
+    job.execution.candidate_errors = [(0, "driver failed".into()), (3, "timeout".into())].into();
+    ControlCommand::Job {
+        mutation: Box::new(JobMutation::Advance {
+            record: Box::new(job),
+            event: "verifying".into(),
+            detail: json!({}),
+        }),
+    }
+}
+
+#[test]
+fn candidate_errors_round_trip_in_tagged_job_command() {
+    let command = job_with_candidate_errors();
+    let bytes = serde_json::to_vec(&command).unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        json["mutation"]["Advance"]["record"]["execution"]["candidateErrors"],
+        json!({"0": "driver failed", "3": "timeout"})
+    );
+    assert_eq!(
+        serde_json::from_slice::<ControlCommand>(&bytes).unwrap(),
+        command
+    );
+}
+
+#[tokio::test]
+async fn candidate_errors_survive_wal_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = batch(1, 1, vec![job_with_candidate_errors()]);
+    let mut store = FileRaftLogStore::open(dir.path()).unwrap();
+    store.save_vote(&Vote::new_committed(1, 1)).await.unwrap();
+    store.blocking_append([entry.clone()]).await.unwrap();
+    drop(store);
+
+    let mut reopened = FileRaftLogStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.try_get_log_entries(1..=1).await.unwrap(), [entry]);
+}
+
+fn job_commands() -> [ControlCommand; 2] {
+    let mut job = job_record();
     let submit = JobMutation::Submit {
         record: Box::new(job.clone()),
         idempotency_key: None,

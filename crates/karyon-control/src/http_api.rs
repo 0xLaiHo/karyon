@@ -174,6 +174,8 @@ struct TurnRequestBody {
     prompt: String,
     write_file_path: Option<String>,
     write_file_content: Option<String>,
+    #[serde(alias = "timeout_ms")]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -818,11 +820,14 @@ async fn authorize_internal_peer_middleware(
 async fn relay_workload_frame(
     State(state): State<HttpAppState>,
     AxumPath((id, epoch)): AxumPath<(String, u64)>,
+    headers: HeaderMap,
     Json(frame): Json<karyon_schema::ControlToNodeFrame>,
 ) -> Result<Json<karyon_schema::NodeToControlFrame>, ControlError> {
+    let timeout_ms = header_str(&headers, crate::service::TURN_TIMEOUT_HEADER)
+        .and_then(|value| value.parse().ok());
     state
         .service
-        .local_workload_rpc(id.into(), karyon_schema::Epoch(epoch), frame)
+        .local_workload_rpc(id.into(), karyon_schema::Epoch(epoch), frame, timeout_ms)
         .await
         .map(Json)
 }
@@ -1623,7 +1628,10 @@ async fn run_turn(
         }
         _ => None,
     };
-    let resp = state.service.run_turn(&cid, body.prompt, wf).await?;
+    let resp = state
+        .service
+        .dispatch_turn(&cid, body.prompt, wf, None, body.timeout_ms)
+        .await?;
     Ok(Json(resp))
 }
 
@@ -2979,6 +2987,15 @@ where
         .await;
     tasks.shutdown().await;
     result
+}
+
+#[cfg(test)]
+#[test]
+fn turn_request_accepts_optional_timeout() {
+    let parse = |json| serde_json::from_str::<TurnRequestBody>(json).unwrap().timeout_ms;
+    assert_eq!(parse(r#"{"prompt":"test"}"#), None);
+    assert_eq!(parse(r#"{"prompt":"test","timeoutMs":45000}"#), Some(45_000));
+    assert_eq!(parse(r#"{"prompt":"test","timeout_ms":45000}"#), Some(45_000));
 }
 
 #[cfg(test)]

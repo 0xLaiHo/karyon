@@ -108,6 +108,7 @@ const EMBEDDED_MANIFESTS: &[(&str, &str)] = &[
     ("claude-code", include_str!("../manifests/claude-code.toml")),
     ("codex", include_str!("../manifests/codex.toml")),
     ("opencode", include_str!("../manifests/opencode.toml")),
+    ("pi", include_str!("../manifests/pi.toml")),
     ("exec", include_str!("../manifests/exec.toml")),
     ("acp-jsonl", include_str!("../manifests/acp-jsonl.toml")),
 ];
@@ -302,7 +303,7 @@ impl DriverManifest {
 }
 
 /// Manages embedded built-in `.toml` driver manifests (`claude-code`, `codex`, `opencode`,
-/// `exec`, `acp-jsonl`), system `/etc/karyon/drivers.d/*.toml` BYO manifests, custom trusted host
+/// `pi`, `exec`, `acp-jsonl`), system `/etc/karyon/drivers.d/*.toml` BYO manifests, custom trusted host
 /// override directories, dynamic TOML registration, offline binary installation, and `AgentDriver`
 /// instantiation (ADR-0005, Ticket 06).
 pub struct DriverManager {
@@ -432,7 +433,7 @@ impl DriverManager {
     }
 
     /// Instantiates a `DeclarativeDriver` directly (for real subprocess streaming execution across
-    /// all 5 built-in + BYO TOML manifests, including `exec` and `acp-jsonl`).
+    /// all built-in + BYO TOML manifests, including `exec` and `acp-jsonl`).
     pub fn instantiate_declarative(
         &self,
         name: &str,
@@ -530,6 +531,15 @@ impl DeclarativeDriver {
                         None,
                         None,
                         loaded.turn_seq > 0,
+                    )
+                } else if loaded.turn_seq == 0 {
+                    // A baseline checkpoint has a workspace cut but no harness session to fork.
+                    (
+                        format!("sess_{}_{}", manifest.name, ctx.capsule_id.0),
+                        None,
+                        None,
+                        None,
+                        false,
                     )
                 } else {
                     match strategy {
@@ -633,7 +643,15 @@ impl DeclarativeDriver {
 
     /// Writes manifest `config_files` into `ctx.home_dir` (idempotent).
     pub fn materialize_config_files(&self) -> Result<(), DriverError> {
-        for (rel, content) in self.config_files(&self.ctx) {
+        self.materialize_config_files_for_model(None)
+    }
+
+    /// Register the turn's model in the rendered manifest before writing to the guest home.
+    pub fn materialize_config_files_for_model(
+        &self,
+        model: Option<&str>,
+    ) -> Result<(), DriverError> {
+        for (rel, mut content) in self.config_files(&self.ctx) {
             if !rel
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -643,6 +661,7 @@ impl DeclarativeDriver {
                     rel.display()
                 )));
             }
+            register_config_model(self.name(), &rel, &mut content, model)?;
             write_atomic_under_root(
                 &self.ctx.home_dir,
                 &rel.to_string_lossy(),
@@ -723,7 +742,7 @@ impl DeclarativeDriver {
         Fut: std::future::Future<Output = Result<SpawnedTurnProcess, DriverError>>,
         F: FnMut(KaryonAgentEvent),
     {
-        self.materialize_config_files()?;
+        self.materialize_config_files_for_model(opts.model)?;
 
         let strategy = self.manifest.effective_fork_strategy();
         let (next_seq, cmd, active_session_id, parent_session_id, handoff_used) = {
@@ -848,6 +867,7 @@ impl DeclarativeDriver {
 
         let mut captured_session_id: Option<String> = None;
         let mut collected_text = Vec::new();
+        let mut last_output_was_assistant = false;
         let mut stalled = false;
         let mut stall_reason: Option<String> = None;
 
@@ -894,6 +914,21 @@ impl DeclarativeDriver {
                     let parsed = self.parse_output_line(&line);
                     for ev in parsed {
                         if let KaryonAgentEvent::OutputText { ref text } = ev {
+                            if self.manifest.name == "claude-code"
+                                && self.manifest.output_protocol == "stream-json"
+                            {
+                                // Claude's success summary can echo its last assistant message.
+                                let value = serde_json::from_str::<serde_json::Value>(&line)
+                                    .unwrap_or_default();
+                                let echo = last_output_was_assistant
+                                    && value["type"] == "result"
+                                    && value["subtype"] == "success"
+                                    && collected_text.last() == Some(text);
+                                last_output_was_assistant = value["type"] == "assistant";
+                                if echo {
+                                    continue;
+                                }
+                            }
                             collected_text.push(text.clone());
                         }
                         if let KaryonAgentEvent::CheckpointSaved {
@@ -1344,6 +1379,55 @@ fn render_template(template: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
+fn register_config_model(
+    driver: &str,
+    path: &Path,
+    content: &mut String,
+    model: Option<&str>,
+) -> Result<(), DriverError> {
+    use serde_json::{Value, json};
+
+    let Some((provider, id)) = model.and_then(|raw| raw.split_once('/')) else {
+        return Ok(());
+    };
+    if provider.is_empty() || id.is_empty() {
+        return Ok(());
+    }
+    let providers = match (driver, path.to_str(), provider) {
+        ("opencode", Some(".config/opencode/opencode.json"), _) => "provider",
+        ("pi", Some(".pi/agent/models.json"), "gateway") => "providers",
+        _ => return Ok(()),
+    };
+    let mut config: Value = serde_json::from_str(content)?;
+    let Some(settings) = config
+        .get_mut(providers)
+        .and_then(|map| map.get_mut(provider))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let models = settings.entry("models");
+    if driver == "opencode" {
+        let models = models
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| {
+                DriverError::InvalidManifest("expected OpenCode models object".into())
+            })?;
+        models.entry(id).or_insert_with(|| json!({ "name": id }));
+    } else {
+        let models = models
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| DriverError::InvalidManifest("expected Pi models array".into()))?;
+        if !models.iter().any(|model| model["id"] == id) {
+            models.push(json!({ "id": id, "name": id }));
+        }
+    }
+    *content = serde_json::to_string_pretty(&config)?;
+    Ok(())
+}
+
 #[async_trait]
 impl AgentDriver for DeclarativeDriver {
     fn name(&self) -> &str {
@@ -1560,67 +1644,51 @@ impl AgentDriver for DeclarativeDriver {
         let mut pending_handoff_path = None;
         let mut has_executed_session_turn = loaded.turn_seq > 0;
 
-        let new_session_id = if loaded.owner_capsule_id == branch.capsule_id.0 {
-            loaded.session_id.clone()
-        } else {
-            let parent_sid = loaded.session_id.clone();
-            match strategy {
-                ForkStrategy::NativeFork => {
-                    pending_native_fork_parent_id = Some(parent_sid.clone());
-                    has_executed_session_turn = false;
-                    loaded.parent_session_id = Some(parent_sid);
-                    loaded.owner_capsule_id = branch.capsule_id.0.clone();
-                    loaded.session_id =
-                        format!("sess_{}_{}", self.manifest.name, branch.capsule_id.0);
-                    write_atomic_under_root(
-                        &branch.home_dir,
-                        rel_ckpt,
-                        &serde_json::to_vec_pretty(&loaded)?,
-                    )?;
-                    loaded.session_id.clone()
-                }
-                ForkStrategy::TranscriptHandoff => {
-                    let rel_handoff = self.manifest.effective_handoff_rel_path();
-                    let handoff_full = branch.home_dir.join(rel_handoff);
-                    let md = render_transcript_handoff_md(&self.manifest.name, &loaded);
-                    write_atomic_under_root(&branch.home_dir, rel_handoff, md.as_bytes())?;
-                    pending_handoff_path = Some(handoff_full);
-                    has_executed_session_turn = false;
-                    loaded.parent_session_id = Some(parent_sid);
-                    loaded.owner_capsule_id = branch.capsule_id.0.clone();
-                    loaded.session_id =
-                        format!("handoff_{}_{}", self.manifest.name, branch.capsule_id.0);
-                    write_atomic_under_root(
-                        &branch.home_dir,
-                        rel_ckpt,
-                        &serde_json::to_vec_pretty(&loaded)?,
-                    )?;
-                    loaded.session_id.clone()
-                }
-                ForkStrategy::LocalRekey | ForkStrategy::Unsupported => {
-                    let new_sid = format!("sess_{}_{}", self.manifest.name, branch.capsule_id.0);
-                    let src_local = format!(".karyon-state/sessions/{parent_sid}.json");
-                    match read_home_file(&branch.home_dir, Path::new(&src_local)) {
-                        Ok(bytes) => write_atomic_under_root(
-                            &branch.home_dir,
-                            &format!(".karyon-state/sessions/{new_sid}.json"),
-                            &bytes,
-                        )?,
-                        Err(DriverError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
+        if loaded.owner_capsule_id != branch.capsule_id.0 {
+            let mut new_sid = format!("sess_{}_{}", self.manifest.name, branch.capsule_id.0);
+            if loaded.turn_seq == 0 {
+                loaded.parent_session_id = None;
+            } else {
+                let parent_sid = loaded.session_id.clone();
+                match strategy {
+                    ForkStrategy::NativeFork => {
+                        pending_native_fork_parent_id = Some(parent_sid.clone());
+                        has_executed_session_turn = false;
                     }
-                    loaded.parent_session_id = Some(parent_sid);
-                    loaded.owner_capsule_id = branch.capsule_id.0.clone();
-                    loaded.session_id = new_sid;
-                    write_atomic_under_root(
-                        &branch.home_dir,
-                        rel_ckpt,
-                        &serde_json::to_vec_pretty(&loaded)?,
-                    )?;
-                    loaded.session_id.clone()
+                    ForkStrategy::TranscriptHandoff => {
+                        let rel = self.manifest.effective_handoff_rel_path();
+                        let md = render_transcript_handoff_md(&self.manifest.name, &loaded);
+                        write_atomic_under_root(&branch.home_dir, rel, md.as_bytes())?;
+                        pending_handoff_path = Some(branch.home_dir.join(rel));
+                        has_executed_session_turn = false;
+                        new_sid = format!("handoff_{}_{}", self.manifest.name, branch.capsule_id.0);
+                    }
+                    ForkStrategy::LocalRekey | ForkStrategy::Unsupported => {
+                        let src_local = format!(".karyon-state/sessions/{parent_sid}.json");
+                        match read_home_file(&branch.home_dir, Path::new(&src_local)) {
+                            Ok(bytes) => write_atomic_under_root(
+                                &branch.home_dir,
+                                &format!(".karyon-state/sessions/{new_sid}.json"),
+                                &bytes,
+                            )?,
+                            Err(DriverError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                                // Some drivers keep no local session file.
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
+                loaded.parent_session_id = Some(parent_sid);
             }
-        };
+            loaded.owner_capsule_id = branch.capsule_id.0.clone();
+            loaded.session_id = new_sid;
+            write_atomic_under_root(
+                &branch.home_dir,
+                rel_ckpt,
+                &serde_json::to_vec_pretty(&loaded)?,
+            )?;
+        }
+        let new_session_id = loaded.session_id;
 
         let mut inner = self.state.lock().await;
         inner.session_id = new_session_id.clone();
@@ -1666,11 +1734,11 @@ mod broker_env_tests {
         for (name, raw) in EMBEDDED_MANIFESTS {
             let manifest = DriverManifest::from_toml_str(raw).expect("embedded manifest");
             let mut expected = BTreeMap::new();
-            if matches!(*name, "claude-code" | "opencode") {
+            if matches!(*name, "claude-code" | "opencode" | "pi") {
                 expected.insert("ANTHROPIC_BASE_URL".into(), base.into());
                 expected.insert("ANTHROPIC_API_KEY".into(), TOKEN.into());
             }
-            if matches!(*name, "codex" | "opencode") {
+            if matches!(*name, "codex" | "opencode" | "pi") {
                 expected.insert("OPENAI_BASE_URL".into(), format!("{base}/v1"));
                 expected.insert("OPENAI_API_KEY".into(), TOKEN.into());
             }
@@ -1688,9 +1756,9 @@ mod broker_env_tests {
         }
     }
 
-    fn codex_driver(tmp: &Path) -> DeclarativeDriver {
+    fn builtin_driver(tmp: &Path, name: &str) -> DeclarativeDriver {
         let ctx = DriverBootstrapCtx {
-            capsule_id: karyon_schema::CapsuleId::new("cap_codex"),
+            capsule_id: karyon_schema::CapsuleId::new(format!("cap_{name}")),
             epoch: karyon_schema::Epoch(1),
             workspace_dir: tmp.join("workspace"),
             home_dir: tmp.join("home"),
@@ -1698,20 +1766,372 @@ mod broker_env_tests {
         #[cfg(target_os = "linux")]
         // SAFETY: geteuid takes no arguments.
         if unsafe { libc::geteuid() } == 0 {
-            fs::create_dir(&ctx.home_dir).expect("create guest home");
+            fs::create_dir_all(&ctx.home_dir).expect("create guest home");
             std::os::unix::fs::chown(&ctx.home_dir, Some(1000), Some(1000))
                 .expect("set guest home ownership");
         }
         DriverManager::new(tmp.join("drivers"), None)
             .expect("driver manager")
-            .instantiate_declarative("codex", ctx)
-            .expect("codex driver")
+            .instantiate_declarative(name, ctx)
+            .expect("built-in driver")
+    }
+
+    fn read_config(
+        driver: &DeclarativeDriver,
+        path: &str,
+        model: Option<&str>,
+    ) -> serde_json::Value {
+        driver
+            .materialize_config_files_for_model(model)
+            .expect("write config");
+        let config = fs::read(driver.ctx.home_dir.join(path)).expect("read config");
+        serde_json::from_slice(&config).expect("valid JSON config")
+    }
+
+    #[test]
+    fn opencode_registers_models_only_for_configured_providers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let driver = builtin_driver(tmp.path(), "opencode");
+        let path = ".config/opencode/opencode.json";
+        let original = read_config(&driver, path, None);
+        let config = read_config(&driver, path, Some("openai/gpt-6.2-sol"));
+        let openai = &config["provider"]["openai"];
+        assert_eq!(openai["options"]["baseURL"], "http://198.18.0.1/v1");
+        assert_eq!(openai["models"]["gpt-6.2-sol"]["name"], "gpt-6.2-sol");
+
+        let config = read_config(&driver, path, Some("gateway/org/model"));
+        let models = &config["provider"]["gateway"]["models"];
+        assert_eq!(models["org/model"]["name"], "org/model");
+        assert_eq!(models["default"]["name"], "Karyon Gateway Default");
+        for model in [
+            "gateway/default",
+            "unknown/model",
+            "openai/",
+            "/model",
+            "bare",
+        ] {
+            assert_eq!(read_config(&driver, path, Some(model)), original, "{model}");
+        }
+    }
+
+    #[test]
+    fn pi_registers_custom_gateway_models_without_duplicating_existing_ids() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let driver = builtin_driver(tmp.path(), "pi");
+        let path = ".pi/agent/models.json";
+        let original = read_config(&driver, path, None);
+        let config = read_config(&driver, path, Some("gateway/gpt-6.2-sol"));
+        assert_eq!(
+            config["providers"]["gateway"]["models"],
+            serde_json::json!([
+                {"id": "default", "name": "Karyon Gateway Default"},
+                {"id": "gpt-6.2-sol", "name": "gpt-6.2-sol"}
+            ])
+        );
+        for model in ["gateway/default", "gateway/", "openai/gpt-6.2-sol"] {
+            assert_eq!(read_config(&driver, path, Some(model)), original, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_uses_offline_broker_config_and_distinct_fork_and_resume_args() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let driver = builtin_driver(tmp.path(), "pi");
+        assert_eq!(driver.binary_version(), "pi-1.x");
+        assert_eq!(driver.session_format_version(), "pi.session.v1");
+        assert_eq!(driver.fork_strategy(), ForkStrategy::NativeFork);
+        assert!(driver.manifest.supports_session_fork && !driver.manifest.sessionless);
+        let config = read_config(&driver, ".pi/agent/models.json", None);
+        let providers = &config["providers"];
+        assert_eq!(providers["openai"]["baseUrl"], "http://198.18.0.1/v1");
+        assert_eq!(providers["anthropic"]["baseUrl"], "http://198.18.0.1");
+        let gateway = &providers["gateway"];
+        assert_eq!(gateway["baseUrl"], "http://198.18.0.1/providers/gateway/v1");
+        assert_eq!(gateway["api"], "openai-completions");
+        assert_eq!(gateway["apiKey"], "$OPENAI_API_KEY");
+        assert_eq!(gateway["models"][0]["id"], "default");
+
+        let mut state = driver.state.lock().await;
+        let command = |state: &DeclarativeInner| {
+            driver.build_effective_turn_command("prompt", Some("gateway/default"), state, None)
+        };
+        let initial = command(&state);
+        assert_eq!(initial.program, "pi");
+        assert_eq!(initial.env["PI_OFFLINE"], "1");
+        assert_eq!(
+            initial.args,
+            [
+                "--mode",
+                "json",
+                "-p",
+                "--no-extensions",
+                "--no-themes",
+                "--no-mcp",
+                "--approve",
+                "prompt",
+                "--model",
+                "gateway/default"
+            ]
+        );
+        let turn_args_len = driver.manifest.turn_args.len();
+        state.pending_native_fork_parent_id = Some("parent".into());
+        let fork = command(&state);
+        assert_eq!(
+            &fork.args[turn_args_len..],
+            ["--fork", "parent", "--model", "gateway/default"]
+        );
+        state.pending_native_fork_parent_id = None;
+        state.has_executed_session_turn = true;
+        state.session_id = "child".into();
+        let resume = command(&state);
+        assert_eq!(
+            &resume.args[turn_args_len..],
+            ["--session", "child", "--model", "gateway/default"]
+        );
+    }
+
+    #[test]
+    fn headless_cli_flags_and_opencode_provider_config() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let claude = builtin_driver(&tmp.path().join("claude"), "claude-code");
+        let cmd = claude.build_turn_command("prompt", None, None, &claude.ctx);
+        assert_eq!(
+            cmd.args,
+            [
+                "--bare",
+                "-p",
+                "prompt",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--dangerously-skip-permissions"
+            ]
+        );
+
+        let opencode = builtin_driver(&tmp.path().join("opencode"), "opencode");
+        let cmd = opencode.build_turn_command("prompt", None, None, &opencode.ctx);
+        assert_eq!(
+            cmd.args,
+            ["run", "--format", "json", "--auto", "--pure", "prompt"]
+        );
+        for key in [
+            "OPENCODE_DISABLE_MODELS_FETCH",
+            "OPENCODE_DISABLE_AUTOUPDATE",
+            "OPENCODE_DISABLE_LSP_DOWNLOAD",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+        ] {
+            assert_eq!(cmd.env[key], "1", "{key}");
+        }
+        let config = read_config(&opencode, ".config/opencode/opencode.json", None);
+        let providers = &config["provider"];
+        for name in ["openai", "anthropic"] {
+            assert_eq!(
+                providers[name]["options"]["baseURL"],
+                "http://198.18.0.1/v1"
+            );
+        }
+        let gateway = &providers["gateway"];
+        assert_eq!(gateway["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(
+            gateway["options"]["baseURL"],
+            "http://198.18.0.1/providers/gateway/v1"
+        );
+        assert_eq!(gateway["options"]["apiKey"], "{env:OPENAI_API_KEY}");
+        assert!(gateway["models"]["default"].is_object());
+    }
+
+    #[cfg(unix)]
+    async fn replay(driver: &DeclarativeDriver, path: &Path) -> SubprocessTurnResult {
+        let turn = driver
+            .run_subprocess_turn_with_launcher(
+                "Reply PROBE_OK",
+                SubprocessTurnOptions::default(),
+                |mut spec| {
+                    spec.program = "cat".into();
+                    spec.args = vec![path.to_string_lossy().into_owned()];
+                    spawn_host_turn_process(spec)
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .expect("replay CLI output");
+        assert_eq!(turn.exit_code, 0);
+        turn
+    }
+
+    #[cfg(unix)]
+    async fn fork_child(parent: &DeclarativeDriver, resume: bool) -> DeclarativeDriver {
+        let saved = parent
+            .quiesce_for_fork(Duration::from_secs(1))
+            .await
+            .expect("checkpoint parent");
+        let ctx = DriverBootstrapCtx {
+            capsule_id: karyon_schema::CapsuleId::new("child"),
+            epoch: parent.ctx.epoch,
+            workspace_dir: parent.ctx.workspace_dir.with_file_name("child-workspace"),
+            home_dir: parent
+                .ctx
+                .home_dir
+                .with_file_name(format!("child-{resume}")),
+        };
+        let rel = saved.checkpoint_path.as_deref().expect("session path");
+        fs::create_dir_all(ctx.home_dir.join(".karyon-state")).expect("child state directory");
+        fs::copy(parent.ctx.home_dir.join(rel), ctx.home_dir.join(rel)).expect("copy checkpoint");
+        let child = DeclarativeDriver::new(
+            parent.manifest.clone(),
+            parent.resolved_binary.clone(),
+            ctx.clone(),
+        )
+        .expect("load forked home");
+        if resume {
+            let branch = BranchContext {
+                capsule_id: ctx.capsule_id,
+                epoch: ctx.epoch,
+                workspace_dir: ctx.workspace_dir,
+                home_dir: ctx.home_dir,
+            };
+            let session = child.resume(&saved, &branch).await.expect("resume child");
+            let bytes = fs::read(branch.home_dir.join(rel)).expect("child checkpoint");
+            let doc: SessionStateFile = serde_json::from_slice(&bytes).expect("session state");
+            assert_eq!(doc.owner_capsule_id, branch.capsule_id.0);
+            assert_eq!(doc.session_id, session.session_id);
+            assert_eq!(session.turn_seq, saved.turn_seq);
+            assert_eq!(
+                doc.parent_session_id,
+                saved.session_id.filter(|_| saved.turn_seq > 0)
+            );
+        }
+        child
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zero_turn_fork_starts_a_fresh_child_without_resume_or_handoff() {
+        for name in ["pi", "claude-code", "codex", "opencode"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let parent = builtin_driver(tmp.path(), name);
+            for resume in [false, true] {
+                let child = fork_child(&parent, resume).await;
+                assert_eq!(
+                    child.current_session_id().await,
+                    format!("sess_{name}_child")
+                );
+                assert!(child.state.lock().await.parent_session_id.is_none());
+                let turn = replay(&child, Path::new("/dev/null")).await;
+                let fresh = child.build_turn_command("Reply PROBE_OK", None, None, &child.ctx);
+                assert_eq!(turn.invoked_args, fresh.args, "{name}, resume={resume}");
+                assert!(turn.handoff_file_used.is_none());
+                let seed = child.ctx.home_dir.join(".karyon-state/fork-seed.md");
+                assert!(!seed.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_turn_fork_uses_the_parent_session_or_transcript() {
+        for (name, version) in [
+            ("pi", "1.12.0"),
+            ("claude-code", "2.1.358"),
+            ("codex", "0.180.0"),
+            ("opencode", "1.19.6"),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let parent = builtin_driver(tmp.path(), name);
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/{name}-{version}.jsonl"));
+            let parent_turn = replay(&parent, &fixture).await;
+            let sid = parent_turn.session_id.as_str();
+            for resume in [false, true] {
+                let child = fork_child(&parent, resume).await;
+                let turn = replay(&child, Path::new("/dev/null")).await;
+                let extra = &turn.invoked_args[child.manifest.turn_args.len()..];
+                match name {
+                    "pi" => assert_eq!(extra, ["--fork", sid]),
+                    "claude-code" => assert_eq!(extra, ["--resume", sid, "--fork-session"]),
+                    "opencode" => assert_eq!(extra, ["--session", "sess_opencode_child"]),
+                    "codex" => {
+                        assert!(extra.is_empty());
+                        let seed = turn.handoff_file_used.expect("transcript handoff");
+                        let md = fs::read_to_string(seed).expect("read transcript");
+                        assert!(md.contains(sid) && md.contains("PROBE_OK"));
+                        assert!(turn.invoked_args.iter().any(|arg| arg.contains(&md)));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_claude_success_summaries_that_echo_the_assistant_are_suppressed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("output.jsonl");
+        fs::write(
+            &path,
+            r#"{"type":"assistant","text":"ok"}
+{"type":"assistant","text":"ok"}
+{"type":"result","subtype":"success","result":"ok"}
+{"type":"result","subtype":"success","result":"ok"}
+{"type":"assistant","text":"draft"}
+{"type":"result","subtype":"success","result":"final"}"#,
+        )
+        .expect("write stream");
+        let mut driver = builtin_driver(tmp.path(), "claude-code");
+        assert_eq!(
+            replay(&driver, &path).await.response,
+            "ok\nok\nok\ndraft\nfinal"
+        );
+        driver.manifest.name = "custom".into();
+        assert_eq!(
+            replay(&driver, &path).await.response,
+            "ok\nok\nok\nok\ndraft\nfinal"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_cli_streams_capture_the_session_and_emit_one_answer() {
+        // Replay selected stdout lines captured from the Linux CLIs with a loopback provider.
+        for (name, version, sid) in [
+            ("codex", "0.180.0", "01a2d5ee-40fb-7002-97e5-7eeae21d8cda"),
+            (
+                "claude-code",
+                "2.1.358",
+                "2fa08866-02f4-4ed8-9876-0bc33f177348",
+            ),
+            ("opencode", "1.19.6", "ses_d2a125c23ffeA4i2b5idLJQJ2M"),
+            ("pi", "1.12.0", "01a2d5ed-aa4c-7373-a1f6-9c3dee1790a5"),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let driver = builtin_driver(tmp.path(), name);
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/{name}-{version}.jsonl"));
+            let lines = fs::read_to_string(&fixture).expect("read CLI fixture");
+            let first = lines.lines().next().expect("session event");
+            assert_eq!(extract_session_id_from_line(first).as_deref(), Some(sid));
+            let expected = if name == "opencode" {
+                Vec::new() // step_start carries the session ID, but isn't a checkpoint.
+            } else {
+                vec![KaryonAgentEvent::CheckpointSaved {
+                    turn_seq: 0,
+                    session_id: Some(sid.into()),
+                }]
+            };
+            assert_eq!(driver.parse_output_line(first), expected, "{name}");
+            let turn = replay(&driver, &fixture).await;
+            assert_eq!(turn.session_id, sid, "{name}");
+            assert_eq!(turn.response, "PROBE_OK", "{name}");
+        }
     }
 
     #[test]
     fn materialize_config_files_preserves_ownership_and_selects_karyon_broker() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mut driver = codex_driver(tmp.path());
+        let mut driver = builtin_driver(tmp.path(), "codex");
         driver.manifest.config_files.insert(
             ".codex/profiles/default.toml".into(),
             "capsule = '{{capsule_id}}'".into(),
@@ -1730,6 +2150,13 @@ mod broker_env_tests {
         assert_eq!(provider["base_url"].as_str(), Some("http://198.18.0.1/v1"));
         assert_eq!(provider["env_key"].as_str(), Some("OPENAI_API_KEY"));
         assert_eq!(provider["wire_api"].as_str(), Some("responses"));
+        let gateway = &config["model_providers"]["gateway"];
+        assert_eq!(
+            gateway["base_url"].as_str(),
+            Some("http://198.18.0.1/providers/gateway/v1")
+        );
+        assert_eq!(gateway["env_key"].as_str(), Some("OPENAI_API_KEY"));
+        assert_eq!(gateway["wire_api"].as_str(), Some("responses"));
 
         #[cfg(target_os = "linux")]
         // SAFETY: geteuid takes no arguments.
@@ -1753,7 +2180,7 @@ mod broker_env_tests {
         use std::os::unix::fs::{MetadataExt, symlink};
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let driver = codex_driver(tmp.path());
+        let driver = builtin_driver(tmp.path(), "codex");
         let home = &driver.ctx.home_dir;
         let outside = tmp.path().join("outside");
         let target = outside.join("config.toml");

@@ -255,7 +255,7 @@ impl ControlService {
                 &serde_json::json!({"serviceId":key.owner.service,"dedupKey":key.dedup,"epoch":epoch,"alerts":batch}),
             )?;
             let delivery = karyon_schema::ServiceDelivery { epoch, through };
-            self.dispatch_turn(&capsule, prompt, None, Some(delivery))
+            self.dispatch_turn(&capsule, prompt, None, Some(delivery), None)
                 .await?;
             if !self.is_workload_leader()
                 || !binding

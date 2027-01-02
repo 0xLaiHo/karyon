@@ -15,6 +15,7 @@ ed25519-dalek.workspace = true
 futures.workspace = true
 hex.workspace = true
 http.workspace = true
+ipnet.workspace = true
 karyon-schema = { path = "../karyon-schema" }
 rand.workspace = true
 reqwest.workspace = true

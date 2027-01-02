@@ -16,7 +16,7 @@ use karyon_schema::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -70,10 +70,18 @@ pub struct LocalSliceState {
     pub local_reserved_micro_usd: u64,
     pub local_spent_micro_usd: u64,
     pub reconciled_spent_micro_usd: u64,
+    /// Attributable portions of the totals. Older pool-only receipts remain
+    /// outside these maps when their capsule cannot be identified.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_spent_by_capsule: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reconciled_spent_by_capsule: BTreeMap<String, u64>,
     pub next_reconcile_seq: u64,
     /// Exact delta sent under next_reconcile_seq, including when the reply was lost.
     #[serde(default)]
     pub pending_delta: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_capsule_id: Option<CapsuleId>,
     /// Set durably before requesting a return; a lost reply must never reopen admission.
     #[serde(default)]
     pub returning: bool,
@@ -99,6 +107,61 @@ impl LocalSliceState {
     pub fn unreconciled_spent_delta(&self) -> u64 {
         self.local_spent_micro_usd
             .saturating_sub(self.reconciled_spent_micro_usd)
+    }
+
+    // Old journals record aggregate receipts but no settlement order. Only attribute
+    // missing operations when we know which spend is still free to send to Control.
+    fn restore_attribution(
+        &mut self,
+        mut settled: BTreeMap<String, u64>,
+    ) -> Result<(), BudgetError> {
+        let inconsistent = || {
+            BudgetError::Conflict(format!(
+                "inconsistent attribution for slice '{}'; retaining Control hold",
+                self.lease.slice_id.0
+            ))
+        };
+        let mut anonymous = self.reconciled_spent_micro_usd;
+        for (cid, &amount) in &self.reconciled_spent_by_capsule {
+            if amount > *self.local_spent_by_capsule.get(cid).unwrap_or(&0) {
+                return Err(inconsistent());
+            }
+            anonymous = anonymous.checked_sub(amount).ok_or_else(inconsistent)?;
+        }
+        if let Some(cid) = &self.pending_capsule_id {
+            let local = self
+                .local_spent_by_capsule
+                .get(&cid.0)
+                .ok_or_else(inconsistent)?;
+            let paid = self.reconciled_spent_by_capsule.get(&cid.0).unwrap_or(&0);
+            if self.pending_delta.is_none_or(|delta| delta > local - paid) {
+                return Err(inconsistent());
+            }
+        } else {
+            // A lost pre-upgrade reply must still replay the original pool-only delta.
+            anonymous = anonymous
+                .checked_add(self.pending_delta.unwrap_or_default())
+                .ok_or_else(inconsistent)?;
+        }
+        let mut missing = self.local_spent_micro_usd;
+        for (cid, &amount) in &self.local_spent_by_capsule {
+            let actual = settled.get_mut(cid).ok_or_else(inconsistent)?;
+            *actual = actual.checked_sub(amount).ok_or_else(inconsistent)?;
+            missing = missing.checked_sub(amount).ok_or_else(inconsistent)?;
+        }
+        let residual = missing.checked_sub(anonymous).ok_or_else(inconsistent)?;
+        if residual == 0 {
+            return Ok(());
+        }
+        settled.retain(|_, amount| *amount != 0);
+        // With multiple possible owners of an old aggregate receipt, keep
+        // the remainder pool-only rather than charging an arbitrary capsule.
+        if anonymous == 0 || settled.len() == 1 {
+            for (cid, amount) in settled {
+                *self.local_spent_by_capsule.entry(cid).or_default() += amount - anonymous;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -341,6 +404,18 @@ pub(crate) fn find_slice_manager_for_op(
     operation_id: &OperationId,
 ) -> Option<Arc<QuotaSliceManager>> {
     let key = (namespace.0.clone(), operation_id.0.clone());
+    find_slice_manager(|mgr| {
+        mgr.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ops
+            .contains_key(&key)
+    })
+}
+
+fn find_slice_manager(
+    matches: impl Fn(&QuotaSliceManager) -> bool,
+) -> Option<Arc<QuotaSliceManager>> {
     SLICE_MANAGERS
         .get()?
         .lock()
@@ -348,13 +423,7 @@ pub(crate) fn find_slice_manager_for_op(
         .iter()
         .rev()
         .filter_map(Weak::upgrade)
-        .find(|mgr| {
-            mgr.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .ops
-                .contains_key(&key)
-        })
+        .find(|mgr| matches(mgr))
 }
 
 /// Admits reservations from Control-debited slices after the Node journal commits the operation.
@@ -370,6 +439,17 @@ pub struct QuotaSliceManager {
 }
 
 impl QuotaSliceManager {
+    /// Flush only the manager attached to this runtime's dedicated Control client.
+    pub async fn reconcile_pending_for_authority(
+        authority: Arc<dyn SliceAuthority>,
+    ) -> Result<usize, BudgetError> {
+        let manager = find_slice_manager(|mgr| Arc::ptr_eq(&mgr.authority, &authority))
+            .ok_or_else(|| {
+                BudgetError::NotFound("quota slice manager for Control client".into())
+            })?;
+        manager.reconcile_pending().await
+    }
+
     pub fn open(
         node_id: NodeId,
         authority: Arc<dyn SliceAuthority>,
@@ -391,6 +471,7 @@ impl QuotaSliceManager {
         }
         let mut ops = HashMap::new();
         let mut slice_usage: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut settled_by_slice: HashMap<String, BTreeMap<String, u64>> = HashMap::new();
         let mut capsule_usage: HashMap<String, (u64, u64)> = HashMap::new();
         for mut op in saved_ops {
             let entry = capsule_usage
@@ -406,6 +487,11 @@ impl QuotaSliceManager {
                 })?;
                 entry.0 = entry.0.saturating_add(spent);
                 slice_entry.0 = slice_entry.0.saturating_add(spent);
+                if slices.contains_key(&op.slice_id.0) {
+                    let amounts = settled_by_slice.entry(op.slice_id.0.clone()).or_default();
+                    let amount = amounts.entry(op.capsule_id.0.clone()).or_default();
+                    *amount = amount.saturating_add(spent);
+                }
             } else {
                 entry.1 = entry.1.saturating_add(op.reserved_micro_usd);
                 slice_entry.1 = slice_entry.1.saturating_add(op.reserved_micro_usd);
@@ -415,13 +501,14 @@ impl QuotaSliceManager {
 
         // Older journals wrote the slice and operation in separate transactions. A torn journal
         // cannot establish how much credit is safe to reuse after restart.
-        for (sid, s) in &slices {
+        for (sid, s) in &mut slices {
             let expected = slice_usage.get(sid).copied().unwrap_or_default();
             if (s.local_spent_micro_usd, s.local_reserved_micro_usd) != expected {
                 return Err(BudgetError::Conflict(format!(
                     "inconsistent budget journal for slice '{sid}'; retaining Control hold"
                 )));
             }
+            s.restore_attribution(settled_by_slice.remove(sid).unwrap_or_default())?;
         }
 
         let manager = Arc::new(Self {
@@ -613,8 +700,11 @@ impl QuotaSliceManager {
             local_reserved_micro_usd: 0,
             local_spent_micro_usd: 0,
             reconciled_spent_micro_usd: 0,
+            local_spent_by_capsule: BTreeMap::new(),
+            reconciled_spent_by_capsule: BTreeMap::new(),
             next_reconcile_seq: 1,
             pending_delta: None,
+            pending_capsule_id: None,
             returning: false,
             control_returning_sealed: false,
             pending_close: false,
@@ -663,44 +753,104 @@ impl QuotaSliceManager {
             if slice.returning {
                 self.finish_return(&slice).await?;
             } else {
-                self.reconcile_slice_delta(&slice.lease.slice_id.0, false)
-                    .await?;
+                self.reconcile_slice_delta(&slice, false).await?;
                 reconciled += 1;
             }
         }
         Ok(reconciled)
     }
 
-    async fn reconcile_slice_delta(&self, sid: &str, close_slice: bool) -> Result<(), BudgetError> {
-        let slice = self.update_slice(sid, |s| {
-            if s.pending_delta.is_none() {
-                s.pending_delta = Some(s.unreconciled_spent_delta());
-                s.pending_close = close_slice;
+    async fn reconcile_slice_delta(
+        &self,
+        slice: &LocalSliceState,
+        close_slice: bool,
+    ) -> Result<(), BudgetError> {
+        // Replay before choosing a new owner or close flag for the next sequence.
+        let replayed = if slice.pending_delta.is_some() {
+            Some(self.send_pending(slice).await?)
+        } else {
+            None
+        };
+        let slice = replayed.as_ref().unwrap_or(slice);
+        if slice.control_returning_sealed {
+            return Ok(());
+        }
+
+        // Drain a bounded snapshot in capsule order. Settlements during the RPCs
+        // remain in the live journal for the next flush. Returning slices are idle.
+        let sid = &slice.lease.slice_id.0;
+        let mut remaining = slice.unreconciled_spent_delta();
+        for (cid, &spent) in &slice.local_spent_by_capsule {
+            let paid = slice.reconciled_spent_by_capsule.get(cid).unwrap_or(&0);
+            let delta = spent - paid;
+            if delta == 0 {
+                continue;
             }
+            remaining -= delta;
+            self.reconcile_one(
+                sid,
+                Some(CapsuleId::new(cid)),
+                delta,
+                close_slice && remaining == 0,
+            )
+            .await?;
+            if remaining == 0 {
+                return Ok(());
+            }
+        }
+        // Pool-only legacy spend, or the zero-delta seal after an earlier flush.
+        if remaining != 0 || close_slice {
+            self.reconcile_one(sid, None, remaining, close_slice)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_one(
+        &self,
+        sid: &str,
+        capsule_id: Option<CapsuleId>,
+        delta: u64,
+        close_slice: bool,
+    ) -> Result<(), BudgetError> {
+        let slice = self.update_slice(sid, |s| {
+            s.pending_delta = Some(delta);
+            s.pending_capsule_id = capsule_id;
+            s.pending_close = close_slice;
         })?;
+        self.send_pending(&slice).await?;
+        Ok(())
+    }
+
+    async fn send_pending(&self, slice: &LocalSliceState) -> Result<LocalSliceState, BudgetError> {
         let delta = slice.pending_delta.ok_or_else(|| {
             BudgetError::Internal("missing journaled reconciliation delta".into())
         })?;
         let lease = self
             .authority
             .reconcile_slice(BudgetSliceReconcileRequest {
-                namespace: slice.lease.namespace,
-                slice_id: slice.lease.slice_id,
+                namespace: slice.lease.namespace.clone(),
+                slice_id: slice.lease.slice_id.clone(),
                 seq: slice.next_reconcile_seq,
                 spent_delta_micro_usd: delta,
-                capsule_id: slice.lease.capsule_id,
+                capsule_id: slice
+                    .pending_capsule_id
+                    .clone()
+                    .or_else(|| slice.lease.capsule_id.clone()),
                 close_slice: slice.pending_close,
             })
             .await?;
-        self.update_slice(sid, |s| {
+        self.update_slice(&slice.lease.slice_id.0, |s| {
             s.lease = lease;
             s.reconciled_spent_micro_usd += delta;
+            if let Some(cid) = s.pending_capsule_id.take() {
+                *s.reconciled_spent_by_capsule.entry(cid.0).or_default() += delta;
+            }
             s.next_reconcile_seq += 1;
             s.control_returning_sealed |= s.pending_close;
             s.pending_close = false;
             s.pending_delta = None;
-        })?;
-        Ok(())
+        })
     }
 
     fn update_slice(
@@ -735,15 +885,7 @@ impl QuotaSliceManager {
                 slice.lease.slice_id.0
             )));
         }
-        let sid = &slice.lease.slice_id.0;
-        if !slice.control_returning_sealed {
-            // A non-closing delta may already have committed with a lost reply. Replay it
-            // with its original sequence before sealing all remaining spend under the next one.
-            if slice.pending_delta.is_some() && !slice.pending_close {
-                self.reconcile_slice_delta(sid, false).await?;
-            }
-            self.reconcile_slice_delta(sid, true).await?;
-        }
+        self.reconcile_slice_delta(slice, true).await?;
         let (closed, returned) = self
             .authority
             .return_slice(BudgetSliceReturnRequest {
@@ -754,8 +896,6 @@ impl QuotaSliceManager {
             .await?;
         self.update_slice(&slice.lease.slice_id.0, |s| {
             s.lease = closed;
-            s.reconciled_spent_micro_usd = s.local_spent_micro_usd;
-            s.pending_delta = None;
         })?;
         Ok(returned)
     }
@@ -772,6 +912,16 @@ impl QuotaSliceManager {
             ));
         }
         let _sync = self.sync.lock().await;
+        self.return_matching_slices_locked(namespace, pool_id, |_| true)
+            .await
+    }
+
+    async fn return_matching_slices_locked(
+        &self,
+        namespace: &Namespace,
+        pool_id: &BudgetPoolId,
+        matches: impl Fn(&LocalSliceState) -> bool,
+    ) -> Result<u64, BudgetError> {
         let targets = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut targets: Vec<_> = g
@@ -780,6 +930,7 @@ impl QuotaSliceManager {
                 .filter(|s| {
                     &s.lease.namespace == namespace
                         && &s.lease.pool_id == pool_id
+                        && matches(s)
                         && g.can_return(s)
                 })
                 .cloned()
@@ -801,6 +952,47 @@ impl QuotaSliceManager {
             total_returned = total_returned.saturating_add(self.finish_return(&slice).await?);
         }
         Ok(total_returned)
+    }
+
+    async fn reserve_with_control(
+        &self,
+        req: &BudgetReservationRequest,
+    ) -> Result<(BudgetReservationReceipt, bool), BudgetError> {
+        let offline = || {
+            BudgetError::AuthorityUnavailable(
+                "local budget slice exhausted while Control is offline (fail-closed)".into(),
+            )
+        };
+        // An offline miss must not wait for an outstanding Control RPC.
+        if !self.is_online() {
+            return Err(offline());
+        }
+        let _sync = self.sync.lock().await;
+        // A concurrent reservation or replenishment may have leased enough credit.
+        if let Some(reservation) = self.try_reserve_from_local_slices(req)? {
+            return Ok(reservation);
+        }
+        if !self.is_online() {
+            return Err(offline());
+        }
+
+        // One operation must fit on one slice. Release idle fragments so Control
+        // can include their unused credit in a single bounded grant.
+        let required = req.conservative_max_micro_usd;
+        self.return_matching_slices_locked(&req.namespace, &req.pool_id, |slice| {
+            let available = slice.available_micro_usd();
+            available > 0 && available < required
+        })
+        .await?;
+        let ask = self.config.default_slice_micro_usd.max(required);
+        self.lease_pool_slice(&req.namespace, &req.pool_id, ask)
+            .await?;
+        self.try_reserve_from_local_slices(req)?.ok_or_else(|| {
+            BudgetError::Exceeded(format!(
+                "budget pool '{}' remaining allowance cannot cover reservation of {} micro-USD",
+                req.pool_id.0, required
+            ))
+        })
     }
 
     fn try_reserve_from_local_slices(
@@ -941,6 +1133,8 @@ impl QuotaSliceManager {
         }
         let mgr = self.clone();
         tokio::spawn(async move {
+            // Don't split freshly returned credit before the waiting request leases it.
+            let _sync = mgr.sync.lock().await;
             let _ = mgr
                 .lease_pool_slice(&namespace, &pool_id, mgr.config.default_slice_micro_usd)
                 .await;
@@ -958,39 +1152,14 @@ impl BudgetAuthority for Arc<QuotaSliceManager> {
         &self,
         req: BudgetReservationRequest,
     ) -> Result<BudgetReservationReceipt, BudgetError> {
-        if let Some((receipt, needs_replenish)) = self.try_reserve_from_local_slices(&req)? {
-            if needs_replenish {
-                self.maybe_spawn_replenish(req.namespace.clone(), req.pool_id.clone());
-            }
-            return Ok(receipt);
+        let (receipt, needs_replenish) = match self.try_reserve_from_local_slices(&req)? {
+            Some(reservation) => reservation,
+            None => self.reserve_with_control(&req).await?,
+        };
+        if needs_replenish {
+            self.maybe_spawn_replenish(req.namespace, req.pool_id);
         }
-
-        // Local slice cannot cover this reservation -> must ask Control for a fresh bounded slice
-        if !self.is_online() {
-            return Err(BudgetError::AuthorityUnavailable(
-                "local budget slice exhausted while Control is offline (fail-closed)".into(),
-            ));
-        }
-
-        let ask = self
-            .config
-            .default_slice_micro_usd
-            .max(req.conservative_max_micro_usd);
-        let _ = self
-            .lease_pool_slice(&req.namespace, &req.pool_id, ask)
-            .await?;
-
-        if let Some((receipt, needs_replenish)) = self.try_reserve_from_local_slices(&req)? {
-            if needs_replenish {
-                self.maybe_spawn_replenish(req.namespace.clone(), req.pool_id.clone());
-            }
-            return Ok(receipt);
-        }
-
-        Err(BudgetError::Exceeded(format!(
-            "budget pool '{}' remaining allowance cannot cover reservation of {} micro-USD",
-            req.pool_id.0, req.conservative_max_micro_usd
-        )))
+        Ok(receipt)
     }
 
     async fn settle_budget(
@@ -1052,6 +1221,8 @@ impl BudgetAuthority for Arc<QuotaSliceManager> {
             st.local_spent_micro_usd = st
                 .local_spent_micro_usd
                 .saturating_add(req.actual_micro_usd);
+            let amount = st.local_spent_by_capsule.entry(cap_id.clone()).or_default();
+            *amount = amount.saturating_add(req.actual_micro_usd);
             st
         };
 

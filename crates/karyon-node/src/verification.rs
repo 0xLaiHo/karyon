@@ -427,28 +427,42 @@ impl KaryonNode {
                 model,
                 args,
             } => {
-                let path = dir.join(format!("turn-{index}.json"));
-                if path.exists() {
-                    return Ok(fs::read(path)?);
+                let result = async {
+                    let path = dir.join(format!("turn-{index}.json"));
+                    if path.exists() {
+                        return Ok(fs::read(path)?);
+                    }
+                    let turn = self
+                        .run_workload_driver_with_override(
+                            cid,
+                            epoch,
+                            &prompt,
+                            false,
+                            Some(CandidateDriverOverride {
+                                driver,
+                                model,
+                                args,
+                            }),
+                        )
+                        .await?;
+                    // Save the successful turn before waiting on Control so that
+                    // losing the flush reply cannot cause the driver to run twice.
+                    let bytes = encode(&turn.turn_seq)?;
+                    let tmp = dir.join(format!("turn-{index}.tmp"));
+                    fs::write(&tmp, &bytes)?;
+                    fs::rename(tmp, path)?;
+                    Ok(bytes)
                 }
-                let result = self
-                    .run_workload_driver_with_override(
-                        cid,
-                        epoch,
-                        &prompt,
-                        false,
-                        Some(CandidateDriverOverride {
-                            driver,
-                            model,
-                            args,
-                        }),
+                .await;
+                // Control scores immediately, including on replay. Failed turns
+                // can also incur spend. A failed flush is retried by the ticker.
+                if let Some(rt) = self.runtime.get() {
+                    let _ = karyon_broker::QuotaSliceManager::reconcile_pending_for_authority(
+                        rt.slices.clone(),
                     )
-                    .await?;
-                let bytes = encode(&result.turn_seq)?;
-                let tmp = dir.join(format!("turn-{index}.tmp"));
-                fs::write(&tmp, &bytes)?;
-                fs::rename(tmp, path)?;
-                Ok(bytes)
+                    .await;
+                }
+                result
             }
             JobNodeOperation::PinBaseline {
                 protected_test_paths,
@@ -752,7 +766,7 @@ impl KaryonNode {
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect(),
-            timeout_ms: Some(30_000),
+            timeout_ms: Some(120_000),
             ..Default::default()
         };
         Ok(self

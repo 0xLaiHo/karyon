@@ -22,7 +22,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 #[test]
-fn driver_manager_loads_five_builtins_supports_custom_toml_and_detects_stalls() {
+fn driver_manager_loads_builtins_supports_custom_toml_and_detects_stalls() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let custom_dir = tmp.path().join("custom");
     std::fs::create_dir_all(&custom_dir).expect("mkdir custom");
@@ -42,6 +42,7 @@ turn_args = ["run", "--text", "{{prompt}}"]
         "claude-code",
         "codex",
         "opencode",
+        "pi",
         "exec",
         "acp-jsonl",
         "goose",
@@ -176,9 +177,9 @@ turn_args = ["run", "--text", "{{prompt}}"]
         .expect("exec quiesce");
     assert!(exec_ckpt.sessionless);
 
-    // 3. Every session-capable built-in manifest (`claude-code`, `codex`, `opencode`) passes:
+    // 3. Every session-capable built-in CLI manifest passes:
     //    turn -> timeout abort + parent recovery -> clean checkpoint -> independent parent/child resume!
-    for name in ["claude-code", "codex", "opencode"] {
+    for name in ["claude-code", "codex", "opencode", "pi"] {
         let manifest = mgr.resolve_driver(name).expect("resolve").clone();
         let parent_ws = tmp.path().join(format!("{name}_parent_ws"));
         let parent_home = tmp.path().join(format!("{name}_parent_home"));

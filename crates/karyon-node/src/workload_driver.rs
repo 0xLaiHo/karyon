@@ -464,6 +464,7 @@ mod tests {
             ("claude-code", &["ANTHROPIC_API_KEY"][..]),
             ("codex", &["OPENAI_API_KEY"][..]),
             ("opencode", &["OPENAI_API_KEY", "ANTHROPIC_API_KEY"][..]),
+            ("pi", &["OPENAI_API_KEY", "ANTHROPIC_API_KEY"][..]),
             ("exec", &[][..]),
         ] {
             let mut spec = CapsuleSpec::minimal_for_test("test");

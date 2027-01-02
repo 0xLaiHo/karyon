@@ -42,10 +42,11 @@ async fn mock_upstream_handler(
     headers: HeaderMap,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
 ) -> Response {
+    let target = uri.path_and_query().expect("request target");
     st.requests
         .lock()
         .await
-        .push((uri.path().to_owned(), headers.clone()));
+        .push((target.to_string(), headers.clone()));
     let credential = headers
         .get("x-api-key")
         .or_else(|| headers.get("authorization"))
@@ -251,6 +252,7 @@ impl TestBrokerHarness {
                 let mut config = BrokerProxyConfig::default_multi_upstream()
                     .with_provider("anthropic", anthropic.clone())
                     .with_provider("openai", openai.clone())
+                    .with_provider("gateway", compat.clone())
                     .with_provider("custom-compat", compat)
                     .with_route("/custom/completions", openai.clone())
                     .with_route("/v1/messages", anthropic);
@@ -428,6 +430,16 @@ async fn colocated_provider_routes_use_their_own_credentials_and_settle_one_pool
             "/providers/custom-compat/v1/chat/completions",
             "/v1/chat/completions",
         ),
+        (
+            "custom-compat",
+            "/providers/gateway/v1/chat/completions",
+            "/v1/chat/completions",
+        ),
+        (
+            "custom-compat",
+            "/providers/gateway/v1/responses",
+            "/v1/responses",
+        ),
         ("openai", "/v1/chat/completions", "/v1/chat/completions"),
         (
             "anthropic",
@@ -526,6 +538,46 @@ async fn colocated_provider_routes_use_their_own_credentials_and_settle_one_pool
         assert_eq!(pool.spent_micro_usd, total_cost, "settled cost for {path}");
         assert_eq!(pool.held_micro_usd, 0, "remaining hold for {path}");
     }
+}
+
+#[tokio::test]
+async fn only_exact_messages_beta_query_is_forwarded_and_counts_for_replay() {
+    let h = TestBrokerHarness::start(1_000_000).await;
+    let requests = &h.upstreams["upstream-key"].state.requests;
+    let token = h.mint_token("cap_parent", Epoch(1));
+    let addr = h
+        .proxy
+        .listener_addr(&CapsuleId::new("cap_parent"))
+        .await
+        .unwrap();
+    let post = |path: &str, op: &str| {
+        h.client
+            .post(format!("http://{addr}{path}"))
+            .bearer_auth(&token)
+            .header("x-karyon-operation-id", op)
+            .header("anthropic-beta", "mock-feature")
+            .json(&serde_json::json!({"model":"claude-sonnet-5-5", "stream":true}))
+            .send()
+    };
+    let beta = "/v1/messages?beta=true";
+    for (path, expected, op) in [
+        (beta, beta, "op-beta"),
+        ("/v1/messages?beta=true&extra=1", "/v1/messages", "op-extra"),
+        ("/v1/responses?beta=true", "/v1/responses", "op-ai"),
+    ] {
+        let res = post(path, op).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        res.bytes().await.unwrap();
+        let (target, headers) = requests.lock().await.pop().unwrap();
+        assert_eq!(target, expected);
+        assert_eq!(headers["anthropic-beta"], "mock-feature");
+    }
+
+    let plain = post("/v1/messages", "op-beta").await.unwrap();
+    assert_eq!(plain.status(), StatusCode::CONFLICT);
+    let body = plain.text().await.unwrap();
+    assert!(body.contains("operation_id_payload_mismatch"));
+    assert!(requests.lock().await.is_empty());
 }
 
 // Use a literal HTTP request target because URL clients normalize dot segments before dispatch.

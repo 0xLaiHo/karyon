@@ -29,6 +29,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TURN_TIMEOUT_HEADER: &str = "x-karyon-turn-timeout-ms";
+
+fn turn_timeout_ms(requested_ms: Option<u64>, configured: Option<&str>) -> u64 {
+    requested_ms
+        .or_else(|| configured?.trim().parse().ok())
+        .unwrap_or(300_000)
+        .clamp(1_000, 600_000)
+}
 
 pub type BoxedArchiveStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>>;
@@ -1635,14 +1643,39 @@ impl ControlService {
         node_id: &NodeId,
         frame: ControlToNodeFrame,
     ) -> Result<(), ControlError> {
-        self.route_to_node(node_id, frame).map(drop)
+        self.route_to_node(node_id, frame, None).map(drop)
+    }
+
+    fn effective_turn_timeout(&self, requested_ms: Option<u64>) -> Duration {
+        if self.rpc_timeout < DEFAULT_RPC_TIMEOUT {
+            return self.rpc_timeout;
+        }
+        let configured = std::env::var("KARYON_TURN_TIMEOUT_MS").ok();
+        Duration::from_millis(turn_timeout_ms(requested_ms, configured.as_deref()))
+    }
+
+    fn turn_timeout_for_frame(
+        &self,
+        frame: &ControlToNodeFrame,
+        requested_ms: Option<u64>,
+    ) -> Option<Duration> {
+        use karyon_schema::JobNodeOperation::{RunCandidateTurn, RunIsolatedVerification};
+        match frame {
+            ControlToNodeFrame::RunTurn { .. }
+            | ControlToNodeFrame::JobStep {
+                operation: RunCandidateTurn { .. } | RunIsolatedVerification { .. },
+                ..
+            } => Some(self.effective_turn_timeout(requested_ms)),
+            _ => None,
+        }
     }
 
     fn route_to_node(
         &self,
         node_id: &NodeId,
         frame: ControlToNodeFrame,
-    ) -> Result<NodeRoute, ControlError> {
+        requested_ms: Option<u64>,
+    ) -> Result<(NodeRoute, Duration), ControlError> {
         if self.engine.node_storage_lost(node_id)? {
             return Err(ControlError::InvalidState(format!(
                 "Node {node_id} execution disk was declared permanently lost"
@@ -1654,13 +1687,17 @@ impl ControlService {
             .unwrap_or_else(|e| e.into_inner())
             .get(node_id)
             .map(|c| c.tx.clone());
-        match tx {
+        let turn_timeout = self.turn_timeout_for_frame(&frame, requested_ms);
+        let route = match tx {
             Some(tx) => tx
                 .send(frame)
                 .map(|()| NodeRoute::Direct)
                 .map_err(|_| ControlError::NodeUnavailable(node_id.0.clone())),
-            None => self.relay_to_gateway(node_id, frame).map(|()| NodeRoute::Relayed),
-        }
+            None => self
+                .relay_to_gateway(node_id, frame, turn_timeout)
+                .map(|()| NodeRoute::Relayed),
+        }?;
+        Ok((route, turn_timeout.unwrap_or(self.rpc_timeout)))
     }
 
     pub(crate) fn pick_node_for_spec(
@@ -1780,14 +1817,22 @@ impl ControlService {
         rx: oneshot::Receiver<T>,
         op_name: &str,
     ) -> Result<T, ControlError> {
-        match tokio::time::timeout(self.rpc_timeout, rx).await {
+        Self::await_rpc_for(rx, op_name, self.rpc_timeout).await
+    }
+
+    async fn await_rpc_for<T>(
+        rx: oneshot::Receiver<T>,
+        op_name: &str,
+        timeout: Duration,
+    ) -> Result<T, ControlError> {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => Err(ControlError::NodeUnavailable(format!(
                 "node disconnected during {op_name}"
             ))),
             Err(_) => Err(ControlError::RpcTimeout(format!(
                 "{op_name} timed out after {}ms",
-                self.rpc_timeout.as_millis()
+                timeout.as_millis()
             ))),
         }
     }
@@ -3239,7 +3284,7 @@ impl ControlService {
         prompt: String,
         write_file: Option<(String, Vec<u8>)>,
     ) -> Result<TurnApiResponse, ControlError> {
-        self.dispatch_turn(capsule_id, prompt, write_file, None)
+        self.dispatch_turn(capsule_id, prompt, write_file, None, None)
             .await
     }
 
@@ -3249,6 +3294,7 @@ impl ControlService {
         prompt: String,
         write_file: Option<(String, Vec<u8>)>,
         service_delivery: Option<karyon_schema::ServiceDelivery>,
+        timeout_ms: Option<u64>,
     ) -> Result<TurnApiResponse, ControlError> {
         let cap = self.capsule_for_operation_consistent(capsule_id).await?;
         let req_id = uuid::Uuid::new_v4().to_string();
@@ -3276,7 +3322,7 @@ impl ControlService {
             key: req_id.clone(),
         };
         let recover_result = service_delivery.is_none();
-        let route = self.route_to_node(
+        let (route, timeout) = self.route_to_node(
             &cap.node_id,
             ControlToNodeFrame::RunTurn {
                 request_id: req_id,
@@ -3286,10 +3332,11 @@ impl ControlService {
                 recover_result,
                 service_delivery,
             },
+            timeout_ms,
         )?;
         // A disconnected shim may outlive the RPC deadline. For a relayed request
         // only the peer can see TurnRecoverable, so loss of its reply is ambiguous too.
-        let reply = self.await_rpc_with_timeout(rx, "run_turn").await.map_err(|err| {
+        let reply = Self::await_rpc_for(rx, "run_turn", timeout).await.map_err(|err| {
             if recover_result
                 && (matches!(route, NodeRoute::Relayed)
                     || self
@@ -3957,7 +4004,7 @@ impl ControlService {
             map: self.pending_archives.clone(),
             key: request_id.clone(),
         };
-        self.send_to_node(
+        let (_, timeout) = self.route_to_node(
             &record.node_id,
             ControlToNodeFrame::JobStep {
                 request_id,
@@ -3966,11 +4013,9 @@ impl ControlService {
                 epoch: record.epoch,
                 operation: op,
             },
+            None,
         )?;
-        match self
-            .await_rpc_with_timeout(rx, "AgentJob Node step")
-            .await?
-        {
+        match Self::await_rpc_for(rx, "AgentJob Node step", timeout).await? {
             NodeToControlFrame::JobStepResult { result, .. } => {
                 result.map_err(ControlError::NodeExecutionFailed)
             }
@@ -4130,4 +4175,82 @@ fn ensure_capsule_lifecycle(record: &CapsuleRecord) -> Result<(), ControlError> 
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod turn_timeout_tests {
+    use super::*;
+    use karyon_schema::JobNodeOperation;
+
+    #[test]
+    fn turn_wait_defaults_to_five_minutes_and_bounds_operator_and_request_values() {
+        assert_eq!(turn_timeout_ms(None, None), 300_000);
+        assert_eq!(turn_timeout_ms(None, Some("invalid")), 300_000);
+        assert_eq!(turn_timeout_ms(None, Some("45000")), 45_000);
+        assert_eq!(turn_timeout_ms(None, Some("0")), 1_000);
+        assert_eq!(turn_timeout_ms(None, Some("600001")), 600_000);
+        assert_eq!(turn_timeout_ms(Some(0), Some("45000")), 1_000);
+        assert_eq!(turn_timeout_ms(Some(u64::MAX), None), 600_000);
+    }
+
+    #[test]
+    fn effective_turn_timeout_preserves_short_rpcs_and_only_extends_long_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StateEngine::open(&dir.path().join("control"), Arc::new(karyon_schema::SystemClock))
+                .unwrap(),
+        );
+        let short = Duration::from_millis(120);
+        let signer = CapsuleTokenSigner::generate();
+        let fast = ControlService::new_with_rpc_timeout(engine.clone(), signer.clone(), short);
+        assert_eq!(fast.effective_turn_timeout(None), short);
+        assert_eq!(fast.effective_turn_timeout(Some(90_000)), short);
+
+        let ctl = ControlService::new(engine, signer);
+        let requested = Some(90_000);
+        let expected = Some(Duration::from_secs(90));
+        assert_eq!(ctl.rpc_timeout, Duration::from_secs(30));
+        let turn = ControlToNodeFrame::RunTurn {
+            request_id: "req".into(),
+            capsule_id: CapsuleId::new("cap"),
+            prompt: "hello".into(),
+            write_file: None,
+            recover_result: true,
+            service_delivery: None,
+        };
+        assert_eq!(ctl.turn_timeout_for_frame(&turn, requested), expected);
+        let job_timeout = |operation| {
+            let frame = ControlToNodeFrame::JobStep {
+                request_id: "req".into(),
+                job_id: "job".into(),
+                capsule_id: CapsuleId::new("cap"),
+                epoch: Epoch(1),
+                operation,
+            };
+            ctl.turn_timeout_for_frame(&frame, requested)
+        };
+        assert_eq!(
+            job_timeout(JobNodeOperation::RunCandidateTurn {
+                index: 0,
+                prompt: "hello".into(),
+                driver: None,
+                model: None,
+                args: None,
+            }),
+            expected
+        );
+        assert_eq!(
+            job_timeout(JobNodeOperation::RunIsolatedVerification {
+                candidate_index: 0,
+                verifier_id: CapsuleId::new("verifier"),
+                spec: karyon_schema::AgentJobSpec {
+                    verify_command: vec!["true".into()],
+                    protected_test_paths: vec![],
+                },
+                baseline_digest: "digest".into(),
+            }),
+            expected
+        );
+        assert_eq!(job_timeout(JobNodeOperation::ReleaseArtifacts), None);
+    }
 }

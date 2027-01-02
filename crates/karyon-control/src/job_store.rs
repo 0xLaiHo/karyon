@@ -51,11 +51,58 @@ pub struct JobExecution {
     pub snapshot_sha256: Option<String>,
     pub diff_sha256: Option<String>,
     pub failure: Option<String>,
+    #[serde(default, deserialize_with = "read_candidate_errors")]
     pub candidate_errors: BTreeMap<usize, String>,
     pub lost_node_id: Option<NodeId>,
     pub interrupted_on_node: Option<NodeId>,
     pub retry_of: Option<String>,
     pub retried_by: Option<String>,
+}
+
+// Internally tagged ControlCommand buffers JSON map keys as strings, bypassing
+// serde_json's usual conversion of object keys to integers during WAL replay.
+fn read_candidate_errors<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<usize, String>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "a candidate index as a string or unsigned integer"
+    )]
+    enum CandidateIndex {
+        Text(String),
+        Integer(usize),
+    }
+
+    struct CandidateErrors;
+    impl<'de> Visitor<'de> for CandidateErrors {
+        type Value = BTreeMap<usize, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of candidate indices to error messages")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut errors = BTreeMap::new();
+            while let Some((key, reason)) = map.next_entry::<CandidateIndex, String>()? {
+                let index = match key {
+                    CandidateIndex::Text(s) => s.parse::<usize>().map_err(|e| {
+                        M::Error::custom(format_args!("invalid candidate index: {e}"))
+                    })?,
+                    CandidateIndex::Integer(i) => i,
+                };
+                if errors.insert(index, reason).is_some() {
+                    return Err(M::Error::custom(format_args!(
+                        "duplicate candidate index {index}"
+                    )));
+                }
+            }
+            Ok(errors)
+        }
+    }
+    d.deserialize_map(CandidateErrors)
 }
 
 // Early persisted Job records nested SubmitJobRequest inside "request". HTTP submissions
@@ -646,5 +693,42 @@ impl StateEngine {
                 .map(|row| Ok(serde_json::from_str(&row?)?))
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::value::{Error, MapDeserializer};
+
+    #[test]
+    fn candidate_errors_accept_missing_field_and_native_integer_keys() {
+        let legacy: JobExecution = serde_json::from_str("{}").unwrap();
+        assert!(legacy.candidate_errors.is_empty());
+
+        let map = MapDeserializer::<_, Error>::new([(3_usize, "timeout")].into_iter());
+        assert_eq!(
+            read_candidate_errors(map).unwrap(),
+            [(3, "timeout".into())].into()
+        );
+        let negative = MapDeserializer::<_, Error>::new([(-1_i64, "timeout")].into_iter());
+        assert!(read_candidate_errors(negative).is_err());
+    }
+
+    #[test]
+    fn candidate_errors_reject_invalid_and_duplicate_indices() {
+        for errors in [
+            r#"{"bad":"error"}"#,
+            r#"{"-1":"error"}"#,
+            r#"{"18446744073709551616":"overflow"}"#,
+            r#"{"3":"first","3":"second"}"#,
+            r#"{"3":"first","03":"second"}"#,
+        ] {
+            let json = format!(r#"{{"candidateErrors":{errors}}}"#);
+            assert!(
+                serde_json::from_str::<JobExecution>(&json).is_err(),
+                "{json}"
+            );
+        }
     }
 }

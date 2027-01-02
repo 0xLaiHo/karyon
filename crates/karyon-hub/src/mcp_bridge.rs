@@ -241,15 +241,12 @@ impl McpServer {
         let cfg = &self.config;
         let (url, pinned) =
             validate_https_url(&cfg.url, cfg.allow_private_network).map_err(|_| RelayFailure)?;
-        let client = self
+        let route = self
             .pool
-            .https_client(
-                url.host_str().ok_or(RelayFailure)?,
-                pinned,
-                cfg.ca_cert_path.as_deref(),
-            )
+            .https_client(&url, pinned, cfg.ca_cert_path.as_deref())
             .map_err(|_| RelayFailure)?;
-        let mut request = client
+        let mut request = route
+            .client
             .post(url)
             .header(header::ACCEPT, "application/json, text/event-stream");
         let mut redactions = Vec::new();

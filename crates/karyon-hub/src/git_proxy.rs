@@ -1,6 +1,7 @@
 use crate::HubError;
 use crate::grants::GrantManager;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use karyon_broker::{check_public_ip, upstream_proxy::HostProxies};
 use karyon_schema::{CapsuleId, Epoch, Namespace, OperationId};
 use reqwest::{Client, Url, header};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -112,14 +113,20 @@ struct RegisteredRemote {
     client: PinnedHttpsPool,
 }
 
-/// One pool per immutable upstream URL. Never cache credentials in the client.
+/// One pool per immutable upstream URL. Upstream credentials stay per request.
 #[derive(Default)]
 pub(crate) struct PinnedHttpsPool(Mutex<Option<PinnedClient>>);
 
 struct PinnedClient {
     pinned: SocketAddr,
     ca: Option<Vec<u8>>,
-    client: Client,
+    route: HttpsRoute,
+}
+
+#[derive(Clone)]
+pub(crate) struct HttpsRoute {
+    pub(crate) client: Client,
+    proxy: Option<Zeroizing<String>>,
 }
 
 fn is_pem(bytes: &[u8]) -> bool {
@@ -128,32 +135,60 @@ fn is_pem(bytes: &[u8]) -> bool {
 }
 
 impl PinnedHttpsPool {
-    /// Pool only connections to the revalidated address with the same TLS trust
-    /// material. Credentials are always resolved separately and set per request.
+    /// Called only after validate_https_url has checked all DNS answers.
     pub(crate) fn https_client(
         &self,
-        host: &str,
-        pinned: SocketAddr,
+        url: &Url,
+        pinned: ValidatedAddress,
         ca_path: Option<&Path>,
-    ) -> Result<Client, HubError> {
+    ) -> Result<HttpsRoute, HubError> {
+        let host = url
+            .host_str()
+            .ok_or_else(|| HubError::Git("missing HTTPS host".into()))?;
+        self.client_for(
+            host,
+            pinned,
+            ca_path,
+            HostProxies::from_env().proxy_for(url),
+        )
+    }
+
+    fn client_for(
+        &self,
+        host: &str,
+        address: ValidatedAddress,
+        ca_path: Option<&Path>,
+        proxy: Option<&str>,
+    ) -> Result<HttpsRoute, HubError> {
+        let pinned = address.first;
+        let proxy = proxy.filter(|_| address.all_public);
         let ca = ca_path.map(std::fs::read).transpose()?;
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.as_ref()
             && cached.pinned == pinned
             && cached.ca == ca
+            && cached.route.proxy.as_ref().map(|s| s.as_str()) == proxy
         {
-            return Ok(cached.client.clone());
+            return Ok(cached.route.clone());
         }
         let mut builder = Client::builder()
             .https_only(true)
             .no_proxy()
-            .resolve(host, pinned)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .timeout(REQUEST_TIMEOUT);
+        builder = if let Some(proxy) = proxy {
+            // The trusted host proxy resolves the CONNECT authority.
+            builder.proxy(
+                reqwest::Proxy::https(proxy)
+                    .map_err(|_| HubError::Git("invalid host HTTPS proxy".into()))?,
+            )
+        } else {
+            builder.resolve(host, pinned)
+        };
         if let Some(data) = &ca {
             let invalid_ca = || HubError::Git("invalid Git HTTPS CA certificate".into());
             let certs = if is_pem(data) {
@@ -171,12 +206,16 @@ impl PinnedHttpsPool {
         let client = builder
             .build()
             .map_err(|_| HubError::Git("cannot configure Git HTTPS client".into()))?;
+        let route = HttpsRoute {
+            client,
+            proxy: proxy.map(|s| Zeroizing::new(s.to_owned())),
+        };
         *cache = Some(PinnedClient {
             pinned,
             ca,
-            client: client.clone(),
+            route: route.clone(),
         });
-        Ok(client)
+        Ok(route)
     }
 }
 
@@ -534,6 +573,11 @@ fn parse_report_status(mut reply: &[u8]) -> Result<(bool, PerRefReportMap), HubE
         }
     }
 
+    // GitHub can append one outer flush to a plain stateless HTTP reply.
+    // The sideband loop already consumed its outer flush.
+    if report.is_empty() && status == b"0000" {
+        status = &[];
+    }
     if !status.is_empty() {
         return Err(HubError::Protocol("trailing report-status data".into()));
     }
@@ -573,7 +617,37 @@ fn allowed_address(ip: IpAddr, private: bool) -> bool {
     }
 }
 
-pub(crate) fn validate_https_url(raw: &str, private: bool) -> Result<(Url, SocketAddr), HubError> {
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedAddress {
+    first: SocketAddr,
+    all_public: bool,
+}
+
+fn validate_addresses(
+    mut addresses: impl Iterator<Item = SocketAddr>,
+    private: bool,
+) -> Result<ValidatedAddress, HubError> {
+    let first = addresses
+        .next()
+        .ok_or_else(|| HubError::Git("cannot resolve Git HTTPS host".into()))?;
+    // CONNECT delegates DNS to the proxy. A mixed public/private result must
+    // stay on the direct pin even when the operator allows private access.
+    let mut all_public = true;
+    for addr in std::iter::once(first).chain(addresses) {
+        if !allowed_address(addr.ip(), private) {
+            return Err(HubError::Git(
+                "Git HTTPS address blocked by network policy".into(),
+            ));
+        }
+        all_public &= check_public_ip(addr.ip()).is_ok();
+    }
+    Ok(ValidatedAddress { first, all_public })
+}
+
+pub(crate) fn validate_https_url(
+    raw: &str,
+    private: bool,
+) -> Result<(Url, ValidatedAddress), HubError> {
     let invalid = || HubError::Git("invalid Git HTTPS URL".into());
     let authority = raw
         .strip_prefix("https://")
@@ -613,18 +687,10 @@ pub(crate) fn validate_https_url(raw: &str, private: bool) -> Result<(Url, Socke
             return Err(invalid());
         }
     }
-    let dns_error = || HubError::Git("cannot resolve Git HTTPS host".into());
-    let mut addresses = (host, url.port_or_known_default().ok_or_else(invalid)?)
+    let addresses = (host, url.port_or_known_default().ok_or_else(invalid)?)
         .to_socket_addrs()
-        .map_err(|_| dns_error())?;
-    let first = addresses.next().ok_or_else(dns_error)?;
-    if !allowed_address(first.ip(), private) || addresses.any(|a| !allowed_address(a.ip(), private))
-    {
-        return Err(HubError::Git(
-            "Git HTTPS address blocked by network policy".into(),
-        ));
-    }
-    Ok((url, first))
+        .map_err(|_| HubError::Git("cannot resolve Git HTTPS host".into()))?;
+    Ok((url, validate_addresses(addresses, private)?))
 }
 
 /// A credential lives only for one host operation. Do not expose the resolver's
@@ -718,7 +784,7 @@ struct HttpsSession<'a> {
     pinned: SocketAddr,
     host: String,
     ca_cert_path: Option<&'a Path>,
-    client: Client,
+    route: HttpsRoute,
     worker: &'a HttpsWorker,
     auth: Option<GitAuth>,
 }
@@ -727,6 +793,7 @@ impl HttpsSession<'_> {
     fn receive_pack(&self, body: Option<&[u8]>) -> Result<Vec<u8>, HubError> {
         let mut request = match body {
             Some(bytes) => self
+                .route
                 .client
                 .post(format!("{}/git-receive-pack", self.url))
                 .header(
@@ -736,6 +803,7 @@ impl HttpsSession<'_> {
                 .header(header::ACCEPT, "application/x-git-receive-pack-result")
                 .body(bytes.to_vec()),
             None => self
+                .route
                 .client
                 .get(format!("{}/info/refs?service=git-receive-pack", self.url))
                 .header(
@@ -1052,15 +1120,15 @@ impl GitSmartHttpGuard {
                 ca_cert_path,
                 allow_private_network,
             } => {
-                // Revalidate at dispatch and use this address for every leg of this operation.
+                // Revalidate at dispatch and use the same route for every leg.
                 let (parsed, pinned) = validate_https_url(url, *allow_private_network)?;
                 let host = parsed
                     .host_str()
                     .ok_or_else(|| HubError::Git("missing Git host".into()))?
                     .to_owned();
-                let client = remote
+                let route = remote
                     .client
-                    .https_client(&host, pinned, ca_cert_path.as_deref())?;
+                    .https_client(&parsed, pinned, ca_cert_path.as_deref())?;
                 let worker = self
                     .https_worker
                     .get_or_init(HttpsWorker::start)
@@ -1087,10 +1155,10 @@ impl GitSmartHttpGuard {
                     .transpose()?;
                 Ok(Upstream::Https(HttpsSession {
                     url,
-                    pinned,
+                    pinned: pinned.first,
                     host,
                     ca_cert_path: ca_cert_path.as_deref(),
-                    client,
+                    route,
                     worker,
                     auth,
                 }))
@@ -1737,8 +1805,8 @@ fn has_commit(path: &Path, oid: &str) -> Result<bool, HubError> {
 
 impl HttpsSession<'_> {
     fn fetch_ref(&self, mirror: &Path, full_ref: &str) -> Result<(), HubError> {
-        // A clean environment prevents proxy, credential helper, trace and URL
-        // rewrite settings from changing the pinned destination or recording auth.
+        // A clean environment prevents ambient Git settings from changing the
+        // validated route or recording credentials.
         let mut git = Command::new("git");
         git.env_clear();
         for name in ["PATH", "SystemRoot", "TEMP", "TMP"] {
@@ -1759,8 +1827,6 @@ impl HttpsSession<'_> {
                 "-c",
                 "http.followRedirects=false",
                 "-c",
-                "http.proxy=",
-                "-c",
                 "credential.helper=",
                 "-c",
                 "http.sslVerify=true",
@@ -1769,11 +1835,20 @@ impl HttpsSession<'_> {
                 "-c",
                 "http.lowSpeedTime=30",
             ]);
-        if self
-            .host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_err()
+        if let Some(proxy) = &self.route.proxy {
+            // Preserve the pool's decision for mirror fetches without putting
+            // proxy credentials on the command line.
+            git.env("KARYON_UPSTREAM_PROXY", proxy.as_str())
+                .arg("--config-env=http.proxy=KARYON_UPSTREAM_PROXY");
+        } else {
+            git.args(["-c", "http.proxy="]);
+        }
+        if self.route.proxy.is_none()
+            && self
+                .host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_err()
         {
             // Older Git versions silently ignore unknown -c settings. Refuse to
             // hand a DNS name to Git unless it understands CURLOPT_RESOLVE.
@@ -2035,4 +2110,196 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const OK_REPORT: &str = "000eunpack ok\n0017ok refs/heads/main\n";
+
+    #[test]
+    fn report_status_accepts_plain_and_github_flushes() {
+        for reply in [
+            format!("{OK_REPORT}0000"),
+            format!("{OK_REPORT}00000000"),
+            format!("002a\x01{OK_REPORT}0009\x0100000000"),
+        ] {
+            let (unpack_ok, refs) = parse_report_status(reply.as_bytes()).unwrap();
+            assert!(unpack_ok);
+            assert_eq!(refs["refs/heads/main"], Ok(()));
+        }
+    }
+
+    #[test]
+    fn report_status_rejects_other_trailing_data() {
+        for tail in ["0005x", "extra", "000", "0000extra", "00000000"] {
+            let reply = format!("{OK_REPORT}0000{tail}");
+            assert!(
+                matches!(
+                    parse_report_status(reply.as_bytes()),
+                    Err(HubError::Protocol(msg)) if msg == "trailing report-status data"
+                ),
+                "tail: {tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn report_status_rejects_extra_flush_inside_or_after_sideband() {
+        let nested = format!("002a\x01{OK_REPORT}000d\x01000000000000");
+        assert!(matches!(
+            parse_report_status(nested.as_bytes()),
+            Err(HubError::Protocol(msg)) if msg == "trailing report-status data"
+        ));
+        let outer = format!("002a\x01{OK_REPORT}0009\x01000000000000");
+        assert!(matches!(
+            parse_report_status(outer.as_bytes()),
+            Err(HubError::Protocol(msg)) if msg == "trailing Git sideband data"
+        ));
+    }
+
+    #[test]
+    fn private_opt_in_does_not_enable_proxying_or_relax_link_local_checks() {
+        let pool = PinnedHttpsPool::default();
+        for host in [
+            "127.10.20.30",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "10.2.3.4",
+            "172.16.1.1",
+            "192.168.0.4",
+            "100.64.0.1",
+            "[fd12::1]",
+        ] {
+            let url = format!("https://{host}/repo");
+            assert!(validate_https_url(&url, false).is_err(), "{host}");
+            let (_, pinned) = validate_https_url(&url, true).unwrap();
+            let route = pool
+                .client_for("git.example", pinned, None, Some("http://proxy:7890"))
+                .unwrap();
+            assert!(route.proxy.is_none(), "{host}");
+        }
+        for url in ["https://169.254.169.254/", "https://[fe80::1]/"] {
+            assert!(validate_https_url(url, true).is_err());
+        }
+        let mixed = [
+            "8.8.8.8:443".parse().unwrap(),
+            "10.1.2.3:443".parse().unwrap(),
+        ];
+        assert!(validate_addresses(mixed.into_iter(), false).is_err());
+        let address = validate_addresses(mixed.into_iter(), true).unwrap();
+        assert_eq!(address.first, mixed[0]);
+        assert!(!address.all_public);
+    }
+
+    #[tokio::test]
+    async fn public_https_uses_connect_and_invalidates_cache_when_route_changes() {
+        let pool = PinnedHttpsPool::default();
+        let pinned =
+            validate_addresses(std::iter::once("8.8.8.8:8443".parse().unwrap()), false).unwrap();
+        let host = "git.example.invalid";
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let route = pool.client_for(host, pinned, None, Some(&proxy)).unwrap();
+            let request = tokio::spawn(async move {
+                route
+                    .client
+                    .get(format!("https://{host}:8443/repo"))
+                    .send()
+                    .await
+            });
+            let line = tokio::time::timeout(Duration::from_secs(3), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                BufReader::new(stream)
+                    .lines()
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(line, "CONNECT git.example.invalid:8443 HTTP/1.1");
+            assert!(request.await.unwrap().is_err());
+        }
+        assert!(
+            pool.client_for(host, pinned, None, None)
+                .unwrap()
+                .proxy
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn mirror_fetch_uses_the_same_connect_route_as_receive_pack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let host = "git.example.invalid";
+        let (_, address) = validate_https_url("https://8.8.8.8/repo", false).unwrap();
+        let route = PinnedHttpsPool::default()
+            .client_for(host, address, None, Some(&proxy))
+            .unwrap();
+        let fetch = tokio::task::spawn_blocking(move || {
+            let dir = tempfile::tempdir().unwrap();
+            init_bare(dir.path(), GitObjectFormat::Sha1).unwrap();
+            HttpsSession {
+                url: "https://git.example.invalid/repo",
+                pinned: address.first,
+                host: host.into(),
+                ca_cert_path: None,
+                route,
+                worker: &HttpsWorker::start().unwrap(),
+                auth: None,
+            }
+            .fetch_ref(dir.path(), "refs/heads/main")
+        });
+        let line = tokio::time::timeout(Duration::from_secs(5), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            BufReader::new(stream)
+                .lines()
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(line.starts_with("CONNECT git.example.invalid:443 HTTP/"));
+        // The fake proxy closes the tunnel before TLS.
+        assert!(fetch.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn loopback_pin_connects_directly_with_tls_even_for_a_dns_name() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pinned = listener.local_addr().unwrap();
+        let host = "local.example.invalid";
+        let route = PinnedHttpsPool::default()
+            .client_for(
+                host,
+                validate_addresses(std::iter::once(pinned), true).unwrap(),
+                None,
+                Some("http://127.0.0.1:1"),
+            )
+            .unwrap();
+        let request = tokio::spawn(async move {
+            route
+                .client
+                .get(format!("https://{host}:{}/", pinned.port()))
+                .send()
+                .await
+        });
+        let first_byte = tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_u8().await.unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(first_byte, 0x16); // TLS handshake
+        assert!(request.await.unwrap().is_err());
+    }
 }

@@ -24,6 +24,12 @@ name = "Karyon Broker"
 base_url = "http://198.18.0.1/v1"
 env_key = "OPENAI_API_KEY"
 wire_api = "responses"
+
+[model_providers.gateway]
+name = "Karyon Gateway"
+base_url = "http://198.18.0.1/providers/gateway/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
 '''
 
 [broker_env]

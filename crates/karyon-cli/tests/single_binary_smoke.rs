@@ -484,16 +484,26 @@ async fn single_binary_cli_supports_driver_token_auth_plugin_and_top_commands() 
     let state_dir = tmp.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
 
-    // 1. `karyon driver list` shows all 5 embedded builtins
+    // 1. `karyon driver list` shows all embedded builtins
     let drv_list = Command::new(karyon_bin())
         .args(["driver", "list", "--state-dir"])
         .arg(&state_dir)
         .output()
         .unwrap();
     assert!(drv_list.status.success());
-    let drv_out = String::from_utf8_lossy(&drv_list.stdout);
-    for builtin in ["claude-code", "codex", "opencode", "exec", "acp-jsonl"] {
-        assert!(drv_out.contains(builtin), "missing builtin {builtin}");
+    let drivers: Vec<serde_json::Value> = serde_json::from_slice(&drv_list.stdout).unwrap();
+    for builtin in [
+        "claude-code",
+        "codex",
+        "opencode",
+        "pi",
+        "exec",
+        "acp-jsonl",
+    ] {
+        assert!(
+            drivers.iter().any(|driver| driver["name"] == builtin),
+            "missing builtin {builtin}"
+        );
     }
 
     // 2. `karyon driver install --from-file`

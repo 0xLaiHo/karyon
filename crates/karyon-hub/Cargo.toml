@@ -12,6 +12,7 @@ base64.workspace = true
 bytes.workspace = true
 hex.workspace = true
 http.workspace = true
+karyon-broker = { path = "../karyon-broker" }
 karyon-schema = { path = "../karyon-schema" }
 reqwest.workspace = true
 rusqlite.workspace = true

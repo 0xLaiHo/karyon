@@ -3,13 +3,15 @@ use karyon_broker::{
     BudgetAuthority, BudgetError, LocalSliceOpRecord, LocalSliceState, QuotaSliceConfig,
     QuotaSliceManager, SliceAuthority, SliceJournalStore, SqliteSliceJournal,
 };
+use karyon_control::{ControlCommand, ControlStateBudgetAuthority, StateEngine};
 use karyon_schema::{
-    BudgetPoolId, BudgetReservationRequest, BudgetSettlementRequest, BudgetSliceLease,
-    BudgetSliceLeaseRequest, BudgetSliceReconcileRequest, BudgetSliceReturnRequest, CapsuleId,
-    Epoch, Namespace, NodeId, OperationId,
+    BudgetPoolId, BudgetPoolSpec, BudgetReservationRequest, BudgetSettlementRequest,
+    BudgetSliceLease, BudgetSliceLeaseRequest, BudgetSliceReconcileRequest,
+    BudgetSliceReturnRequest, CapsuleId, Epoch, Namespace, NodeId, OperationId, PricingCatalog,
+    SystemClock,
 };
 use rusqlite::Connection;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 // These are v0.1 journal rows. Keep the wire format independent of today's serializer.
@@ -53,6 +55,432 @@ impl SliceAuthority for LocalOnlyAuthority {
     ) -> Result<(BudgetSliceLease, u64), BudgetError> {
         panic!("local settlement must not return the slice");
     }
+}
+
+fn reservation(id: &str, amount: u64) -> BudgetReservationRequest {
+    BudgetReservationRequest {
+        namespace: Namespace::new("team"),
+        pool_id: BudgetPoolId::new("shared"),
+        capsule_id: CapsuleId::new(format!("cap-{id}")),
+        operation_id: OperationId::new(id),
+        epoch: Epoch(1),
+        pricing_version: PricingCatalog::default_catalog().version,
+        conservative_max_micro_usd: amount,
+    }
+}
+
+fn shared_pool(
+    dir: &TempDir,
+) -> Result<(Arc<StateEngine>, Arc<QuotaSliceManager>), Box<dyn std::error::Error>> {
+    let engine = Arc::new(StateEngine::open(
+        &dir.path().join("control.sqlite"),
+        Arc::new(SystemClock),
+    )?);
+    engine.apply(ControlCommand::RegisterNode {
+        node_id: NodeId::new("node-1"),
+        instance_id: "instance-1".into(),
+    })?;
+    engine.apply(ControlCommand::CreateBudgetPool {
+        spec: BudgetPoolSpec {
+            pool_id: BudgetPoolId::new("shared"),
+            namespace: Namespace::new("team"),
+            max_cost_micro_usd: 5_000_000,
+            pricing_version: PricingCatalog::default_catalog().version,
+        },
+    })?;
+    let manager = open_manager(
+        dir,
+        Arc::new(ControlStateBudgetAuthority::new(engine.clone())),
+    )?;
+    Ok((engine, manager))
+}
+
+fn open_manager(
+    dir: &TempDir,
+    authority: Arc<dyn SliceAuthority>,
+) -> Result<Arc<QuotaSliceManager>, BudgetError> {
+    QuotaSliceManager::open(
+        NodeId::new("node-1"),
+        authority,
+        Arc::new(SqliteSliceJournal::open(
+            &dir.path().join("journal.sqlite"),
+        )?),
+        QuotaSliceConfig::default(),
+    )
+}
+
+async fn settle_shared_capsules(
+    engine: &StateEngine,
+    manager: &Arc<QuotaSliceManager>,
+) -> Result<BudgetSliceLease, Box<dyn std::error::Error>> {
+    let lease = manager
+        .lease_pool_slice(
+            &Namespace::new("team"),
+            &BudgetPoolId::new("shared"),
+            100_000,
+        )
+        .await?;
+    assert!(lease.capsule_id.is_none());
+    // Settle in reverse order so the reconciliation order is independent of arrival.
+    for (id, actual_micro_usd) in [("b", 6_789), ("a", 12_345)] {
+        let req = reservation(id, 20_000);
+        engine.apply(ControlCommand::RegisterCapsule {
+            capsule_id: req.capsule_id.clone(),
+            namespace: req.namespace.clone(),
+            node_id: lease.node_id.clone(),
+            budget_pool_id: req.pool_id.clone(),
+            family_baseline_id: format!("baseline-{id}"),
+            initial_generation_id: format!("gen-{id}"),
+            epoch: req.epoch,
+        })?;
+        let receipt = manager.reserve_budget(req).await?;
+        let settlement = BudgetSettlementRequest {
+            namespace: receipt.namespace,
+            pool_id: receipt.pool_id,
+            capsule_id: receipt.capsule_id,
+            operation_id: receipt.operation_id,
+            actual_micro_usd,
+        };
+        assert!(!manager.settle_budget(settlement.clone()).await?.is_replay);
+        assert!(manager.settle_budget(settlement).await?.is_replay);
+    }
+    Ok(lease)
+}
+
+fn assert_shared_spend(
+    engine: &StateEngine,
+    lease: &BudgetSliceLease,
+    held: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = engine.get_budget_pool_state(&lease.pool_id)?.expect("pool");
+    assert_eq!(pool.spent_micro_usd, 19_134);
+    assert_eq!(pool.held_micro_usd, held);
+    for (id, spent) in [("cap-a", 12_345), ("cap-b", 6_789)] {
+        assert_eq!(
+            engine.capsule_spent_micro_usd(&lease.namespace, &CapsuleId::new(id))?,
+            spent
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_slice_attributes_each_capsule_once_across_reconcile_restart_and_return()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let (engine, manager) = shared_pool(&dir)?;
+    let lease = settle_shared_capsules(&engine, &manager).await?;
+    manager.reconcile_pending().await?;
+    assert_shared_spend(&engine, &lease, 80_866)?;
+    drop(manager);
+
+    let manager = open_manager(
+        &dir,
+        Arc::new(ControlStateBudgetAuthority::new(engine.clone())),
+    )?;
+    assert_eq!(manager.reconcile_pending().await?, 0);
+    assert_shared_spend(&engine, &lease, 80_866)?;
+    // All spend is already reconciled. Control still requires a zero-delta seal.
+    assert_eq!(
+        manager
+            .return_unused_for_pool(&lease.namespace, &lease.pool_id)
+            .await?,
+        80_866
+    );
+    assert_shared_spend(&engine, &lease, 0)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_unpaid_operations_recover_owners_and_flush_only_the_matching_runtime()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let (engine, manager) = shared_pool(&dir)?;
+    let lease = settle_shared_capsules(&engine, &manager).await?;
+    drop(manager);
+    let journal = SqliteSliceJournal::open(&dir.path().join("journal.sqlite"))?;
+    let mut slice = journal.load_active_slices()?.remove(0);
+    slice.local_spent_by_capsule.clear();
+    journal.save_slice(&slice, None)?;
+
+    let client = Arc::new(ControlStateBudgetAuthority::new(engine.clone()));
+    let manager = open_manager(&dir, client.clone())?;
+    // A different runtime can have the same node, pool, capsule and operation IDs.
+    let other = TempDir::new()?;
+    let (other_engine, other_manager) = shared_pool(&other)?;
+    settle_shared_capsules(&other_engine, &other_manager).await?;
+    assert_eq!(
+        QuotaSliceManager::reconcile_pending_for_authority(client).await?,
+        1
+    );
+    assert_eq!(manager.reconcile_pending().await?, 0);
+    assert_shared_spend(&engine, &lease, 80_866)?;
+    assert_eq!(
+        other_engine
+            .get_budget_pool_state(&lease.pool_id)?
+            .expect("pool")
+            .spent_micro_usd,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_pending_pool_receipt_does_not_rebill_or_absorb_new_capsule_spend()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let (engine, manager) = shared_pool(&dir)?;
+    let lease = settle_shared_capsules(&engine, &manager).await?;
+    drop(manager);
+    let journal = SqliteSliceJournal::open(&dir.path().join("journal.sqlite"))?;
+    let mut slice = journal.load_active_slices()?.remove(0);
+    slice.local_spent_by_capsule.clear();
+    // An old pool-only request committed, then more operations settled before restart.
+    let control = Arc::new(ControlStateBudgetAuthority::new(engine.clone()));
+    control
+        .reconcile_slice(BudgetSliceReconcileRequest {
+            namespace: lease.namespace.clone(),
+            slice_id: lease.slice_id.clone(),
+            seq: 1,
+            spent_delta_micro_usd: 6_789,
+            capsule_id: None,
+            close_slice: false,
+        })
+        .await?;
+    slice.pending_delta = Some(6_789);
+    journal.save_slice(&slice, None)?;
+    let manager = open_manager(&dir, control.clone())?;
+    let mut req = reservation("a", 100);
+    req.operation_id = OperationId::new("after-upgrade");
+    manager.reserve_budget(req.clone()).await?;
+    manager
+        .settle_budget(BudgetSettlementRequest {
+            namespace: req.namespace,
+            operation_id: req.operation_id,
+            pool_id: req.pool_id,
+            capsule_id: req.capsule_id,
+            actual_micro_usd: 76,
+        })
+        .await?;
+    drop(manager);
+    let manager = open_manager(&dir, control.clone())?;
+    manager.reconcile_pending().await?;
+    drop(manager);
+    let manager = open_manager(&dir, control)?;
+    assert_eq!(manager.reconcile_pending().await?, 0);
+    assert_eq!(
+        manager
+            .return_unused_for_pool(&lease.namespace, &lease.pool_id)
+            .await?,
+        80_790
+    );
+    assert_eq!(
+        engine
+            .get_budget_pool_state(&lease.pool_id)?
+            .expect("pool")
+            .spent_micro_usd,
+        19_210
+    );
+    assert_eq!(
+        engine.capsule_spent_micro_usd(&lease.namespace, &CapsuleId::new("cap-a"))?,
+        76
+    );
+    assert_eq!(
+        engine.capsule_spent_micro_usd(&lease.namespace, &CapsuleId::new("cap-b"))?,
+        0
+    );
+    Ok(())
+}
+
+// Commit to real Control, but lose the first reply for each sequence. Control only
+// compares the amount on replay, so check the entire request here.
+struct LostReplies {
+    control: ControlStateBudgetAuthority,
+    requests: Mutex<Vec<BudgetSliceReconcileRequest>>,
+}
+
+#[async_trait]
+impl SliceAuthority for LostReplies {
+    async fn lease_slice(
+        &self,
+        req: BudgetSliceLeaseRequest,
+    ) -> Result<BudgetSliceLease, BudgetError> {
+        self.control.lease_slice(req).await
+    }
+
+    async fn reconcile_slice(
+        &self,
+        req: BudgetSliceReconcileRequest,
+    ) -> Result<BudgetSliceLease, BudgetError> {
+        let lease = self.control.reconcile_slice(req.clone()).await?;
+        let mut requests = self.requests.lock().expect("requests");
+        let replay = requests.iter().any(|r| r.seq == req.seq);
+        requests.push(req);
+        if replay {
+            Ok(lease)
+        } else {
+            Err(BudgetError::AuthorityUnavailable("lost reply".into()))
+        }
+    }
+
+    async fn return_slice(
+        &self,
+        req: BudgetSliceReturnRequest,
+    ) -> Result<(BudgetSliceLease, u64), BudgetError> {
+        self.control.return_slice(req).await
+    }
+}
+
+#[tokio::test]
+async fn shared_slice_return_replays_each_lost_reply_and_seals_only_the_last_delta()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let (engine, manager) = shared_pool(&dir)?;
+    let lease = settle_shared_capsules(&engine, &manager).await?;
+    drop(manager);
+    let authority = Arc::new(LostReplies {
+        control: ControlStateBudgetAuthority::new(engine.clone()),
+        requests: Mutex::default(),
+    });
+    for _ in 0..2 {
+        let manager = open_manager(&dir, authority.clone())?;
+        assert!(matches!(
+            manager
+                .return_unused_for_pool(&lease.namespace, &lease.pool_id)
+                .await,
+            Err(BudgetError::AuthorityUnavailable(_))
+        ));
+        assert_eq!(
+            manager.local_available_for_pool(&lease.namespace, &lease.pool_id),
+            0
+        );
+    }
+    let manager = open_manager(&dir, authority.clone())?;
+    manager.reconcile_pending().await?;
+    assert_eq!(manager.reconcile_pending().await?, 0);
+    let expected = |seq, id: &str, amount, close_slice| BudgetSliceReconcileRequest {
+        namespace: lease.namespace.clone(),
+        slice_id: lease.slice_id.clone(),
+        seq,
+        spent_delta_micro_usd: amount,
+        capsule_id: Some(CapsuleId::new(id)),
+        close_slice,
+    };
+    let a = expected(1, "cap-a", 12_345, false);
+    let b = expected(2, "cap-b", 6_789, true);
+    assert_eq!(
+        *authority.requests.lock().expect("requests"),
+        [a.clone(), a, b.clone(), b]
+    );
+    assert_shared_spend(&engine, &lease, 0)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fragmented_idle_credit_covers_a_larger_reservation_until_the_pool_is_spent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let (engine, manager) = shared_pool(&dir)?;
+    let pool = BudgetPoolId::new("shared");
+    // The first slice has 2,593,445 left, while Control can grant at most 2,400,000
+    // more. Only returning idle credit can cover the child's single reservation.
+    for (id, reserve, actual) in [
+        ("parent", 2_600_000, 6_555),
+        ("child", 2_700_000, 2_700_000),
+        ("remainder", 2_293_445, 2_293_445),
+    ] {
+        let receipt = manager.reserve_budget(reservation(id, reserve)).await?;
+        assert_eq!(receipt.reserved_micro_usd, reserve);
+        assert!(!receipt.is_replay);
+        manager
+            .settle_budget(BudgetSettlementRequest {
+                namespace: receipt.namespace,
+                pool_id: receipt.pool_id,
+                capsule_id: receipt.capsule_id,
+                operation_id: receipt.operation_id,
+                actual_micro_usd: actual,
+            })
+            .await?;
+    }
+    manager.reconcile_pending().await?;
+    let state = engine.get_budget_pool_state(&pool)?.expect("shared pool");
+    assert_eq!(state.spent_micro_usd, 5_000_000);
+    assert_eq!(state.held_micro_usd, 0);
+    assert!(matches!(
+        manager.reserve_budget(reservation("exhausted", 1)).await,
+        Err(BudgetError::Exceeded(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fragmented_pool_stays_local_offline_and_admits_concurrent_retries_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let (_, manager) = shared_pool(&dir)?;
+    let req = reservation("retry", 5_000_000);
+    for amount in [2_600_000, 2_400_000] {
+        manager
+            .lease_pool_slice(&req.namespace, &req.pool_id, amount)
+            .await?;
+    }
+    manager.set_online(false);
+    assert!(matches!(
+        manager.reserve_budget(req.clone()).await,
+        Err(BudgetError::AuthorityUnavailable(_))
+    ));
+    assert_eq!(
+        manager.local_available_for_pool(&req.namespace, &req.pool_id),
+        5_000_000
+    );
+
+    manager.set_online(true);
+    let (a, b) = tokio::join!(
+        manager.reserve_budget(req.clone()),
+        manager.reserve_budget(req.clone())
+    );
+    assert_ne!(a?.is_replay, b?.is_replay);
+    assert_eq!(
+        manager.local_available_for_pool(&req.namespace, &req.pool_id),
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn coalescing_skips_in_flight_and_ambiguous_reservations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let (engine, manager) = shared_pool(&dir)?;
+    let req = reservation("in-flight", 200_000);
+    manager
+        .lease_pool_slice(&req.namespace, &req.pool_id, 3_000_000)
+        .await?;
+    manager.reserve_budget(req.clone()).await?;
+    // The 2,800,000 free on this active slice must stay there. Control can
+    // grant only 2,000,000, even after returning any other idle fragments.
+    let child = reservation("child", 3_000_000);
+    assert!(matches!(
+        manager.reserve_budget(child.clone()).await,
+        Err(BudgetError::Exceeded(_))
+    ));
+    manager.mark_operation_ambiguous(&req.namespace, &req.operation_id, [1; 32], "lost")?;
+    assert!(matches!(
+        manager.reserve_budget(child).await,
+        Err(BudgetError::Exceeded(_))
+    ));
+    assert_eq!(manager.pending_ambiguous_ops().len(), 1);
+    assert_eq!(
+        manager
+            .return_unused_for_pool(&req.namespace, &req.pool_id)
+            .await?,
+        2_000_000
+    );
+    let state = engine
+        .get_budget_pool_state(&req.pool_id)?
+        .expect("shared pool");
+    assert_eq!(state.held_micro_usd, 3_000_000);
+    Ok(())
 }
 
 #[tokio::test]

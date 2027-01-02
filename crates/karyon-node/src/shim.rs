@@ -9,7 +9,7 @@
 //!   `OpenPty`/`PtyWrite`/`PtyResize`/`PtyRead`, `ReadEvents`, `Shutdown`).
 //! - Detached `setsid()` OS process spawn (`oom_score_adj = -999`, closed parent FDs) and
 //!   zero-kill hot-upgrade re-attachment (`DetachedShimClient::attach_existing`).
-//! - Real subprocess execution across all 5 built-in + BYO `Driver` manifests via `DriverManager`
+//! - Real subprocess execution across all built-in + BYO `Driver` manifests via `DriverManager`
 //!   with live streaming into `events.ring` and `StallDetector` circuit-breaking.
 
 use crate::NodeError;
